@@ -1,71 +1,76 @@
 # Claude Pass Radar
 
-A private-to-you Telegram alert workflow for discovering publicly shared Claude Pro guest-pass URLs. It searches X and Threads first, then public/community sources, extracts genuine `claude.ai/referral/<code>` URLs, removes tracking parameters, de-duplicates links, and sends alerts to your Telegram chat.
+A Telegram alert workflow for discovering publicly shared Claude Pro guest-pass URLs. It prioritizes X and Threads, then adds Reddit's weekly guest-pass thread, Bluesky, and publicly indexed Telegram channels. It extracts genuine `claude.ai/referral/<code>` URLs, removes tracking parameters, de-duplicates links, and sends a compact alert to your Telegram chat.
 
-## What it monitors
+## Source coverage
 
-| Source | Method | Important limitation |
-|---|---|---|
-| X | Free Nitter-compatible search instances, Bing public-index RSS, and Jina Reader of public search pages | Free Nitter search results may be cached or community-limited. X does not provide a free public-post search API; its official API is paid. |
-| Threads | Bing public-index RSS and Jina Reader of public search pages | Search-engine indexing can lag. Official public keyword search requires Meta app permissions/approval. |
-| Reddit | Finds the current r/Claude weekly Guest Pass Thread and reads the public thread through Jina Reader | Reddit discontinued its old RSS route; this monitors the weekly thread, not all Reddit. |
-| Bluesky | Public AppView search API, with endpoint/route fallbacks | Public API availability and rate limits can vary. |
-| Extra sources | Optional RSS/Atom feeds via `EXTRA_RSS_URLS` | Feed must be publicly accessible. |
+| Priority | Source | Method | What to expect |
+|---|---|---|---|
+| 1 | X | Free Nitter-compatible search instances, Bing public-index RSS, and Jina Reader on public X search pages | Best-effort only. Free Nitter search may be cached, limited, Cloudflare-protected, or unavailable from GitHub-hosted runners. |
+| 2 | Threads | Bing public-index RSS, Jina Reader on public search pages, optional official keyword-search API | Public indexing can lag. Official search of other people's posts requires Meta's advanced `threads_keyword_search` permission. |
+| 3 | Reddit | Discover the current r/Claude weekly Guest Pass Thread and read its public page through Jina Reader | The old RSS method is no longer used. Access to Reddit pages can still be blocked or incomplete. |
+| 4 | Bluesky | Public AppView search API with multiple host/route fallbacks | Currently the most consistent API-based fallback in our tests; public API availability can vary. |
+| 5 | Telegram public channels | Bing public-index RSS for public `t.me` / `telegram.me` pages | Only channels/posts indexed by the search engine are discoverable. |
+| — | Extra sources | Optional public RSS/Atom feeds using `EXTRA_RSS_URLS` | Feed must be publicly reachable. |
 
-**Honest coverage note:** no fully free method gives guaranteed, complete, real-time search across all public X and Threads posts. The official X post-read API is pay-per-use (currently priced per post read); Threads public keyword search is permission-gated. This project therefore combines free public-index/search-page routes and reports which sources actually responded. It does not claim that a successful GitHub run means every post on X or Threads was searched.
+**Important coverage limit:** there is no fully free method that guarantees complete, real-time search across all public X and Threads posts. X's official post-read API is pay-per-use. Threads public keyword search is permission-gated. The bot combines public-index/search-page routes and reports source health instead of claiming that every post was searched.
 
-## How often it runs
+## Scan frequency and notifications
 
-- GitHub Actions tries to run every 5 minutes, at minutes 2, 7, 12, 17, and so on (UTC).
-- The offset avoids starting exactly at the top of the hour, when GitHub documents higher schedule load.
-- GitHub schedules can still be delayed or dropped; 5 minutes is the shortest supported interval, not a delivery guarantee.
-- The first scan after 24 hours sends a Telegram health report showing per-source reachability and referral counts.
-- If all the priority X/Threads routes fail, the bot sends a source-outage alert (rate-limited to once every 6 hours).
+- GitHub Actions attempts a scan every 5 minutes, at minutes 2, 7, 12, 17, and so on (UTC).
+- The schedule is offset from the top of the hour to reduce the chance of GitHub's documented schedule delays.
+- GitHub can still delay or drop scheduled events. Five minutes is the shortest supported interval, not a delivery guarantee.
+- Up to **five new referral URLs** are bundled into a single Telegram message per scan. Additional newly found links remain queued for later scans, preventing a flood of individual Telegram messages.
+- Timestamped posts older than seven days are ignored. Sources without a usable post date are retained but clearly labelled as undated.
+- The first scan after 24 hours sends a daily health report with per-source reachability, response details, and the number of new links found.
+- If every priority X/Threads discovery route fails, the bot sends a source-outage alert, rate-limited to once every six hours.
+- Telegram sends retry temporary network, HTTP 5xx, and rate-limit failures before the run is marked failed.
 
-## Alert rules
+## Referral-link recognition
 
-The scanner alerts only when it sees a URL matching:
+A referral link is expected to look like:
 
 ```text
 https://claude.ai/referral/<referral-code>
 ```
 
-It canonicalizes the link by dropping tracking query parameters, preserves the originating post/search URL where available, groups matches across sources, and sends each unique referral URL once. Previously sent links are saved in `data/seen.json`.
+The parser accepts direct URLs in text, HTML, RSS/Atom descriptions, percent-encoded text, and supported X `t.co` redirects. It rejects lookalike domains such as `notclaude.ai`, ignores tracking query parameters when constructing the canonical URL, and de-duplicates the same invitation if it appears on multiple sources.
 
-A URL match **does not prove that the invitation still has redemptions available**. Guest passes can expire or be exhausted; the bot does not log into Claude, redeem the invitation, or test a user's eligibility. Verify the offer on Claude before entering payment details.
+A URL match **does not prove that a pass still has redemptions available**. Guest passes can be exhausted, withdrawn, or expire. The bot does not log into Claude, redeem the invitation, or validate anyone's eligibility. Check that Claude's checkout page explicitly shows the 7-day Pro trial before entering payment details.
 
 ## Setup
 
-This repository is already wired for the Telegram bot and scheduled workflow.
+The repository already includes the Telegram bot workflow and monitor.
 
 1. Create a bot with [@BotFather](https://t.me/BotFather), then open the bot chat and press **Start**.
-2. In this repository, open **Settings → Secrets and variables → Actions**.
+2. In this repository, go to **Settings → Secrets and variables → Actions**.
 3. Add these **Repository secrets**:
-   - `TELEGRAM_BOT_TOKEN`: the current BotFather token. Keep it private and never commit it.
+   - `TELEGRAM_BOT_TOKEN`: your current BotFather token. Keep it private; never commit it.
    - `TELEGRAM_CHAT_ID`: your numeric Telegram chat ID.
-4. Optionally add:
-   - `THREADS_ACCESS_TOKEN`: an approved Meta Threads access token with public `threads_keyword_search` permission. Without the permission, this source is not available for searching other people's public posts.
+4. Optional:
+   - `THREADS_ACCESS_TOKEN`: an approved Meta Threads token with public `threads_keyword_search` permission. Without it, the official API cannot search other people's public posts.
    - `EXTRA_RSS_URLS`: extra public RSS/Atom URLs separated by commas or newlines.
 5. Open **Actions → Claude Pass Radar → Run workflow**. Leave **Send a Telegram test message instead of scanning** unchecked for a real scan. Check it only to test Telegram delivery.
-6. Inspect the job logs for a source-by-source diagnostic summary.
+6. Review each run's **Compile and test the monitor** step and the source-by-source diagnostic logs.
 
-No paid API keys or external hosting are required for the current configuration. Python uses only its standard library. GitHub Actions standard runners are free for public repositories, subject to GitHub's current usage policies. Jina Reader's keyless allowance is limited (currently 20 requests per minute), so the monitor intentionally makes only a small number of requests per scan.
+No paid API keys or external hosting are required for the current configuration. Python uses only its standard library. GitHub Actions standard runners are free for public repositories, subject to GitHub's current usage policies. Jina Reader's no-key allowance is currently limited to 20 requests per minute, so the monitor uses a small number of page reads per scan.
 
 ## Security and terms
 
-- Never commit your Telegram token, access tokens, or chat ID. Use GitHub Actions repository secrets.
-- This is a passive private alert tool. It does not auto-repost referral codes, contact posters, mass-message people, or redeem passes.
-- Anthropic's Guest Pass Terms govern who may send and redeem invitations. Read the current [Guest Pass Terms](https://www.anthropic.com/legal/guest-pass-terms) and [Guest Pass help page](https://support.claude.com/en/articles/13456702-claude-code-claude-cowork-and-claude-design-guest-passes) before redeeming. Eligibility and offer conditions may change.
+- Never commit the Telegram token, Threads access token, or chat ID. Keep credentials in GitHub Actions repository secrets.
+- The monitor passively alerts you in a private Telegram chat. It does not auto-repost codes, contact posters, mass-message people, or redeem passes.
+- Anthropic's [Guest Pass Terms](https://www.anthropic.com/legal/guest-pass-terms) and [Guest Pass help page](https://support.claude.com/en/articles/13456702-claude-code-claude-cowork-and-claude-design-guest-passes) control eligibility and how invitations may be shared. Read the current terms before redeeming.
 
 ## Troubleshooting
 
-- **No test notification:** make sure you sent `/start` to your bot and that both Telegram secrets are exact and current.
-- **No referral alert:** check the latest daily heartbeat and Actions logs. A scan can successfully find no links, or one or more source pages may be blocked or unavailable.
-- **X has no hits:** free search instances can be cached/limited and Bing indexing can lag; this is not proof that X has no posts.
-- **Threads API is unavailable:** Meta's public keyword-search permission is optional; the bot falls back to public-index/search-page routes.
-- **Scheduled runs stop:** confirm the workflow remains on the default branch and that repository Actions are enabled. GitHub may disable scheduled workflows on inactive public repositories after a prolonged period without repository activity.
+- **No test message:** confirm you have pressed `/start` in your bot chat and both Telegram secrets are exact and current.
+- **No referral alert:** a healthy scan can find no new referral links. Check the daily heartbeat and source diagnostics rather than relying on the absence of messages.
+- **X has no hits:** free search instances may block automated requests; Bing indexing can lag. This is not proof that X has no relevant posts.
+- **Threads reader shows a login page or tiny response:** the platform is gating public content. Apply for the official Threads keyword-search permission if you need more complete coverage.
+- **Reddit reader shows a challenge page:** public Reddit reading may be blocked. The code retains the latest known weekly thread URL and attempts to rediscover the new weekly thread periodically.
+- **Scheduled runs stop:** keep the workflow on the default branch and maintain repository activity. GitHub may disable scheduled workflows on inactive public repositories after a prolonged period.
 
-## Development checks
+## Automated checks
 
 Every run first executes:
 
