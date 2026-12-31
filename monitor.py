@@ -245,10 +245,13 @@ def fetch_reader(target_url: str, source: str) -> SourceResult:
         blocked_markers = (
             "log in to continue", "sign in to continue", "verify you are human",
             "captcha", "enable javascript", "temporarily blocked", "rate limit exceeded",
-            "something went wrong. try again", "log in to x", "sign in to x",
-            "log in to threads", "sign in to threads", "join threads", "log in to reddit",
-            "sign in to reddit", "access denied", "cloudflare turnstile",
-            "this page is not available", "this content is not available",
+            "something went wrong", "log in to x", "sign in to x",
+            "log in to threads", "sign in to threads", "join threads",
+            "log in or sign up for threads", "see what people are talking about and join the conversation",
+            "log in to reddit", "log in to your reddit account", "sign in to reddit",
+            "blocked by network security", "use your developer token",
+            "access denied", "cloudflare turnstile", "this page is not available",
+            "this content is not available",
         )
         lower_text = text.lower()
         if any(marker in lower_text for marker in blocked_markers):
