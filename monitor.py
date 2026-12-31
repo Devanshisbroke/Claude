@@ -515,7 +515,7 @@ def fetch_bluesky_query(query: str) -> SourceResult:
 def fetch_threads_api(query: str) -> SourceResult:
     token = os.getenv("THREADS_ACCESS_TOKEN", "").strip()
     if not token:
-        return SourceResult("Threads official API", False, "not configured (Meta permission/token required)")
+        return SourceResult("Threads official API", False, "not configured (Threads User Access Token and permission required)")
     params = urllib.parse.urlencode({
         "q": query,
         "search_type": "RECENT",
@@ -523,26 +523,47 @@ def fetch_threads_api(query: str) -> SourceResult:
         "fields": "id,text,permalink,timestamp,username",
         "access_token": token,
     })
-    # Official current host is graph.threads.com, not graph.threads.net.
-    url = "https://graph.threads.com/v1.0/keyword_search?" + params
-    try:
-        payload = json.loads(http_get(url, {"Accept": "application/json"}, 2 * 1024 * 1024))
-        posts = payload.get("data", [])
-        hits = []
-        for post in posts:
-            body = post.get("text", "")
-            hits.extend(make_hits(
-                [body],
-                "Threads (official API)",
-                post.get("permalink", "https://www.threads.com"),
-                f"Thread by @{post.get('username', 'unknown')}",
-                clean_text(body),
-                post.get("timestamp", ""),
-            ))
-        return SourceResult("Threads official API", True, f"{len(posts)} posts; {len(hits)} referral URLs", hits)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
-        log.warning("Threads API unavailable: %s", exc)
-        return SourceResult("Threads official API", False, str(exc)[:180])
+    # Meta examples currently surface both graph.threads.com and graph.threads.net.
+    # Try the .com host first, then the established .net host if unavailable.
+    last_error = None
+    payload = None
+    for host in ("graph.threads.com", "graph.threads.net"):
+        url = f"https://{host}/v1.0/keyword_search?{params}"
+        try:
+            payload = json.loads(http_get(url, {"Accept": "application/json"}, 2 * 1024 * 1024))
+            break
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = json.loads(exc.read(32 * 1024)).get("error", {}).get("message", f"HTTP {exc.code}")
+            except (ValueError, OSError, AttributeError):
+                detail = f"HTTP {exc.code}"
+            last_error = f"{host}: {detail}"
+            # Try the other host only for host/routing errors. Permission errors
+            # are returned as a clear diagnostic rather than duplicated requests.
+            if exc.code not in {404, 421, 502, 503, 504}:
+                return SourceResult("Threads official API", False, last_error[:220])
+            continue
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
+            last_error = f"{host}: {str(exc)[:150]}"
+            continue
+
+    if payload is None:
+        log.warning("Threads API unavailable: %s", last_error or "both Graph hosts failed")
+        return SourceResult("Threads official API", False, (last_error or "both Graph hosts failed")[:220])
+
+    posts = payload.get("data", [])
+    hits = []
+    for post in posts:
+        body = post.get("text", "")
+        hits.extend(make_hits(
+            [body],
+            "Threads (official API)",
+            post.get("permalink", "https://www.threads.com"),
+            f"Thread by @{post.get('username', 'unknown')}",
+            clean_text(body),
+            post.get("timestamp", ""),
+        ))
+    return SourceResult("Threads official API", True, f"{len(posts)} posts; {len(hits)} referral URLs", hits)
 
 
 def find_reddit_thread(markdown: str) -> str:
@@ -651,8 +672,16 @@ def collect_sources(state: dict) -> list[SourceResult]:
     results.append(fetch_bluesky_query("claude.ai/referral"))
     results.append(fetch_bluesky_query('"Claude guest pass"'))
 
-    # Official Threads search is optional and only works for public posts after Meta approval.
-    results.append(fetch_threads_api("claude.ai/referral"))
+    # Use several recent keyword queries. Without Advanced Access, Meta restricts
+    # results to the authenticated user's own posts.
+    for threads_query in (
+        "claude.ai/referral",
+        "Claude guest pass",
+        "Claude Pro guest pass",
+        "Claude Code guest pass",
+    ):
+        results.append(fetch_threads_api(threads_query))
+        time.sleep(0.15)
 
     extra = os.getenv("EXTRA_RSS_URLS", "")
     for index, feed_url in enumerate((x.strip() for x in re.split(r"[\n,]+", extra) if x.strip()), 1):
