@@ -808,34 +808,43 @@ def main() -> int:
     before = json.dumps(state, sort_keys=True)
     results = collect_sources(state)
     all_hits = [hit for result in results for hit in result.hits]
+    fresh_hits = [hit for hit in all_hits if is_recent_post(hit.published)]
+    stale_count = len(all_hits) - len(fresh_hits)
     grouped: dict[str, list[Hit]] = {}
-    for hit in all_hits:
+    for hit in fresh_hits:
         grouped.setdefault(hit.url, []).append(hit)
 
     seen = set(state.get("seen_urls", []))
     new_urls = [url for url in grouped if url not in seen]
-    log.info("Source summary:\n%s", status_summary(results))
-    log.info("Total referral URLs: %d; new URLs: %d", len(grouped), len(new_urls))
+    log.info("Source summary:\\n%s", status_summary(results))
+    log.info(
+        "Referral URLs: %d; stale timestamped hits ignored: %d; new URLs: %d",
+        len(grouped), stale_count, len(new_urls),
+    )
 
     sent_urls = []
-    for url in new_urls:
-        group = sorted(grouped[url], key=lambda item: source_priority(item.source))
-        primary = group[0]
-        other_sources = [item.source for item in group[1:]]
+    if new_urls:
+        batch_urls = new_urls[:MAX_ALERTS_PER_SCAN]
+        entries = []
+        for url in batch_urls:
+            group = sorted(grouped[url], key=lambda item: source_priority(item.source))
+            entries.append((group[0], [item.source for item in group[1:]]))
         try:
-            telegram_send(token, chat_id, format_alert(primary, other_sources))
+            telegram_send(
+                token, chat_id,
+                format_alert_batch(entries, max(0, len(new_urls) - len(batch_urls))),
+            )
         except (urllib.error.URLError, TimeoutError, OSError, ValueError, RuntimeError) as exc:
-            log.error("Could not send referral alert: %s", exc)
+            log.error("Could not send referral batch: %s", exc)
             return 1
-        sent_urls.append(url)
-        log.info("Telegram referral alert delivered: %s", url)
-        time.sleep(0.2)
+        sent_urls = batch_urls
+        log.info("Telegram delivered one batch containing %d referral links", len(sent_urls))
 
     if sent_urls:
         state["seen_urls"] = list(state.get("seen_urls", [])) + sent_urls
 
     try:
-        send_daily_heartbeat(token, chat_id, state, results, len(sent_urls))
+        send_daily_heartbeat(token, chat_id, state, results, len(new_urls))
         maybe_send_source_warning(token, chat_id, state, results)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError, RuntimeError) as exc:
         log.error("Could not send status message: %s", exc)
