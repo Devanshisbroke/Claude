@@ -214,11 +214,98 @@ def bing_rss_url(query: str) -> str:
     return "https://www.bing.com/search?" + params
 
 
+def fetch_fxtwitter_post(post_url: str, source: str, published: str = "") -> list[Hit]:
+    """Expand one X post found by public indexing into its full text and expanded URLs.
+
+    FxTwitter exposes public, read-only per-post lookups. Its global search route is
+    currently unavailable, so this only enriches X posts discovered by Bing/Nitter.
+    """
+    match = re.search(r"/(?:status|statuses)/(\d+)", urllib.parse.urlsplit(post_url).path)
+    if not match:
+        return []
+    post_id = match.group(1)
+    api_url = f"https://api.fxtwitter.com/2/status/{post_id}"
+    try:
+        payload = json.loads(http_get(
+            api_url,
+            headers={"Accept": "application/json"},
+            max_bytes=1024 * 1024,
+            timeout=TIMEOUT,
+        ))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
+        log.debug("FxTwitter could not expand %s: %s", post_id, str(exc)[:120])
+        return []
+
+    post = payload.get("status") or {}
+    if not isinstance(post, dict) or payload.get("code", 200) != 200 or post.get("type") == "tombstone":
+        return []
+
+    texts = [post.get("text", "")]
+    raw_text = post.get("raw_text")
+    if isinstance(raw_text, dict):
+        texts.append(raw_text.get("text", ""))
+    elif isinstance(raw_text, str):
+        texts.append(raw_text)
+
+    expanded_urls = []
+    entities = post.get("entities") or {}
+    for link in entities.get("urls", []) if isinstance(entities, dict) else []:
+        if isinstance(link, dict):
+            expanded_urls.extend([
+                link.get("expanded_url", ""),
+                link.get("url", ""),
+                link.get("display_url", ""),
+            ])
+    card = post.get("card") or {}
+    if isinstance(card, dict):
+        expanded_urls.extend([card.get("url", ""), card.get("expanded_url", "")])
+
+    author = post.get("author") or {}
+    username = author.get("screen_name") or author.get("username") or ""
+    canonical_post_url = post.get("url") or post_url
+    title = f"X post by @{username}" if username else "X indexed post"
+    timestamp = post.get("created_at") or published
+
+    return make_hits(
+        [*texts, *expanded_urls],
+        source,
+        canonical_post_url,
+        title,
+        clean_text(" ".join(texts)),
+        timestamp,
+    )
+
+
 def fetch_bing(query: str, source: str) -> SourceResult:
     try:
         body = http_get(bing_rss_url(query), max_bytes=2 * 1024 * 1024)
-        hits, item_count, _ = parse_feed(body, source)
-        return SourceResult(source, True, f"{item_count} indexed results; {len(hits)} referral URLs", hits)
+        hits, item_count, items = parse_feed(body, source)
+        enriched = 0
+        if source.startswith("X ("):
+            # Enrich up to five fresh, indexed X status pages. Keep the fan-out low:
+            # FxTwitter is a public community service, not a guaranteed official API.
+            expanded_ids = set()
+            for item in items:
+                if not is_recent_post(item.get("published", "")):
+                    continue
+                post_url = item.get("link", "")
+                match = re.search(r"/(?:status|statuses)/(\d+)", urllib.parse.urlsplit(post_url).path)
+                if not match or match.group(1) in expanded_ids:
+                    continue
+                expanded_ids.add(match.group(1))
+                hits.extend(fetch_fxtwitter_post(post_url, source + " (post expanded)", item.get("published", "")))
+                enriched += 1
+                if enriched >= 5:
+                    break
+                time.sleep(0.15)
+        unique = {}
+        for hit in hits:
+            unique.setdefault(hit.url, hit)
+        return SourceResult(
+            source, True,
+            f"{item_count} indexed results; {enriched} X posts expanded; {len(unique)} referral URLs",
+            list(unique.values()),
+        )
     except (urllib.error.URLError, TimeoutError, OSError, ValueError, ET.ParseError) as exc:
         log.warning("%s failed: %s", source, exc)
         return SourceResult(source, False, str(exc)[:180])
