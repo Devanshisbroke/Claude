@@ -80,6 +80,16 @@ jobs:
               [*remote.get("seen_urls", []), *local.get("seen_urls", [])]
           ))[-5000:]
 
+          # Merge one-time Claude referral preflight results. Prefer the newest check.
+          remote_checks = remote.get("referral_checks", {}) or {}
+          local_checks = local.get("referral_checks", {}) or {}
+          merged_checks = dict(remote_checks)
+          for referral_url, result in local_checks.items():
+              previous = merged_checks.get(referral_url) or {}
+              if (result.get("checked_at") or "") >= (previous.get("checked_at") or ""):
+                  merged_checks[referral_url] = result
+          merged["referral_checks"] = dict(list(merged_checks.items())[-5000:])
+
           # Keep the newest Reddit discovery timestamp and its matching thread URL.
           local_reddit_time = local.get("reddit_thread_checked_at") or ""
           remote_reddit_time = remote.get("reddit_thread_checked_at") or ""
