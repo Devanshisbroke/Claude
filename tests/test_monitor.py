@@ -95,6 +95,24 @@ class SocialPostTests(unittest.TestCase):
         self.assertEqual(get.call_count, 2)
         self.assertIn("SEARCHPOSTS", get.call_args_list[1].args[0])
 
+
+    @patch("monitor.http_get")
+    def test_reader_marks_reddit_network_block_as_unavailable(self, get):
+        get.return_value = (
+            b"You've been blocked by network security. To continue, log in to your Reddit account."
+        )
+        result = monitor.fetch_reader("https://www.reddit.com/r/claude/comments/example", "Reddit test")
+        self.assertFalse(result.ok)
+        self.assertIn("login/challenge", result.detail)
+
+    @patch("monitor.http_get")
+    def test_reader_marks_threads_login_wall_as_unavailable(self, get):
+        get.return_value = (
+            b'Log in or sign up for Threads. See what people are talking about and join the conversation.'
+        )
+        result = monitor.fetch_reader("https://www.threads.com/search/", "Threads test")
+        self.assertFalse(result.ok)
+
     def test_expands_short_x_link_even_if_another_direct_link_exists(self):
         markup = (
             b'<html><body>'
