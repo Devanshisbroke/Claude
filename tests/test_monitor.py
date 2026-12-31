@@ -1,6 +1,8 @@
+import io
 import json
 import unittest
-from urllib.error import HTTPError
+from datetime import datetime, timedelta, timezone
+from urllib.error import HTTPError, URLError
 from unittest.mock import patch
 
 import monitor
@@ -64,6 +66,15 @@ class FeedParsingTests(unittest.TestCase):
         self.assertEqual(hits, [])
 
 
+class FreshnessTests(unittest.TestCase):
+    def test_recent_posts_are_kept_and_old_timestamped_posts_are_ignored(self):
+        recent = datetime.now(timezone.utc).isoformat()
+        old = (datetime.now(timezone.utc) - timedelta(days=9)).isoformat()
+        self.assertTrue(monitor.is_recent_post(recent))
+        self.assertFalse(monitor.is_recent_post(old))
+        self.assertTrue(monitor.is_recent_post(""))  # Keep results when a source omits its date.
+
+
 class SocialPostTests(unittest.TestCase):
     def test_finds_weekly_reddit_guest_pass_thread(self):
         markdown = (
@@ -100,6 +111,53 @@ class SocialPostTests(unittest.TestCase):
                 "https://claude.ai/referral/Short456",
             ],
         )
+
+    @patch("monitor.http_get")
+    def test_reader_preserves_page_text_for_weekly_thread_discovery(self, get):
+        page = (
+            "Weekly Guest Pass Thread\\n"
+            "https://www.reddit.com/r/claude/comments/1yxcanx/weekly_guest_pass_thread/\\n"
+            "https://claude.ai/referral/AbC123xyz"
+        ).encode("utf-8")
+        get.return_value = page
+        result = monitor.fetch_reader("https://www.reddit.com/r/claude/search/", "Reddit test")
+        self.assertEqual(result.raw_text, page.decode("utf-8"))
+        self.assertIn("1yxcanx", monitor.find_reddit_thread(result.raw_text))
+
+
+class NotificationTests(unittest.TestCase):
+    def test_batches_multiple_links_into_one_readable_message(self):
+        hit_a = monitor.Hit(
+            "https://claude.ai/referral/AbC123xyz",
+            "Bluesky",
+            "https://bsky.app/profile/example.com/post/1",
+            "Guest pass shared",
+            "",
+            "2026-12-31T10:00:00Z",
+        )
+        hit_b = monitor.Hit(
+            "https://claude.ai/referral/Def456uvw",
+            "X (public index)",
+            "https://x.com/example/status/123",
+            "Claude Pro invite",
+            "",
+            "",
+        )
+        message = monitor.format_alert_batch([(hit_a, []), (hit_b, [])], queued_count=4)
+        self.assertIn("AbC123xyz", message)
+        self.assertIn("Def456uvw", message)
+        self.assertIn("4 additional new link(s)", message)
+        self.assertEqual(message.count("OPEN REFERRAL LINK"), 2)
+
+    @patch("monitor.time.sleep")
+    @patch("monitor.urllib.request.urlopen")
+    def test_retries_temporary_telegram_network_failure(self, urlopen, _sleep):
+        urlopen.side_effect = [
+            URLError("connection reset by peer"),
+            io.BytesIO(b'{"ok": true, "result": {}}'),
+        ]
+        monitor.telegram_send("private-token", "123456", "test")
+        self.assertEqual(urlopen.call_count, 2)
 
 
 if __name__ == "__main__":
