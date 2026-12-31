@@ -52,17 +52,65 @@ jobs:
           TEST_NOTIFICATION: ${{ inputs.test_notification }}
         run: python monitor.py
 
-      - name: Save deduplication state
+      - name: Merge and save referral state
         if: always()
         run: |
+          # Preserve this scan's state before switching to the latest main.
+          cp data/seen.json /tmp/claude-pass-radar-local-seen.json
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/seen.json
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: update referral alert state"
-            # A maintainer may push a code update while this scan is running.
-            # Rebase the small state-only commit on the newest main before pushing.
+
+          # Merge local and remote state rather than rebasing conflicting JSON files.
+          # Retry if a maintainer pushes another commit between fetch and push.
+          for attempt in 1 2 3; do
             git fetch origin main
-            git rebase origin/main
-            git push origin HEAD:main
-          fi
+            git checkout -B state-save origin/main
+
+            python - <<'PY'
+          import json
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          local = json.loads(Path("/tmp/claude-pass-radar-local-seen.json").read_text())
+          remote_path = Path("data/seen.json")
+          remote = json.loads(remote_path.read_text()) if remote_path.exists() else {}
+
+          merged = dict(remote)
+          merged["seen_urls"] = list(dict.fromkeys(
+              [*remote.get("seen_urls", []), *local.get("seen_urls", [])]
+          ))[-5000:]
+
+          # Keep the newest Reddit discovery timestamp and its matching thread URL.
+          local_reddit_time = local.get("reddit_thread_checked_at") or ""
+          remote_reddit_time = remote.get("reddit_thread_checked_at") or ""
+          if local_reddit_time >= remote_reddit_time:
+              merged["reddit_thread_checked_at"] = local_reddit_time
+              if local.get("reddit_thread_url"):
+                  merged["reddit_thread_url"] = local["reddit_thread_url"]
+
+          # Heartbeat and outage-warning timestamps should only move forward.
+          for key in ("last_heartbeat_at", "last_source_warning_at"):
+              merged[key] = max(local.get(key) or "", remote.get(key) or "")
+
+          merged["updated_at"] = datetime.now(timezone.utc).isoformat()
+          remote_path.parent.mkdir(parents=True, exist_ok=True)
+          remote_path.write_text(json.dumps(merged, indent=2) + "\\n")
+          PY
+
+            git add data/seen.json
+            if git diff --cached --quiet; then
+              echo "Referral state already up to date."
+              exit 0
+            fi
+
+            git commit -m "chore: merge referral alert state"
+            if git push origin HEAD:main; then
+              echo "Referral state saved."
+              exit 0
+            fi
+
+            echo "Push raced with another commit; refreshing and retrying."
+          done
+
+          echo "Could not save referral state after three attempts."
+          exit 1
