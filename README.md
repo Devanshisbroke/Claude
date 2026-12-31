@@ -53,8 +53,19 @@ The repository already includes the Telegram bot workflow and monitor.
    - `TELEGRAM_BOT_TOKEN`: your current BotFather token. Keep it private; never commit it.
    - `TELEGRAM_CHAT_ID`: your numeric Telegram chat ID.
 4. Optional:
-   - `THREADS_ACCESS_TOKEN`: an approved Meta Threads token with public `threads_keyword_search` permission. Without it, the official API cannot search other people's public posts.
+   - `THREADS_ACCESS_TOKEN`: a Threads **User Access Token** obtained through OAuth with `threads_basic` and `threads_keyword_search`. An App ID/App Secret pair alone is not this token. Without Advanced Access approval for `threads_keyword_search`, Meta limits search to posts owned by the authenticated account.
    - `EXTRA_RSS_URLS`: extra public RSS/Atom URLs separated by commas or newlines.
+
+### Official Threads integration checklist
+
+1. Choose one Meta app that has the **Threads API** use case configured. Do not mix credentials from two different apps.
+2. In that app's Threads use case, add `threads_basic` and `threads_keyword_search`. The first is required for account authorization; the second is required for keyword search.
+3. Complete OAuth for your own Threads account and grant the requested scopes. The resulting Threads **User Access Token** is what belongs in the GitHub secret `THREADS_ACCESS_TOKEN`.
+4. In Development mode, add your account as an app role / Threads Tester and accept the invitation in Threads' website permissions. This only enables testing with permitted app-role accounts.
+5. To search public posts from arbitrary accounts, request and receive Advanced Access for `threads_keyword_search` through Meta App Review. Meta's published allowed-use language focuses on helping users manage their social-media presence, so approval for a standalone guest-pass discovery bot is not guaranteed.
+6. Keep the App Secret private. It is not a substitute for the User Access Token. The access-token exchange is performed through the OAuth authorization-code flow; never paste the App Secret or access token into a chat or public repository.
+
+The bot searches four phrases through the official Threads endpoint when the token is present: `claude.ai/referral`, `Claude guest pass`, `Claude Pro guest pass`, and `Claude Code guest pass`. It requests recent results and applies the one-hour source-timestamp gate before any referral URL preflight.
 5. Open **Actions → Claude Pass Radar → Run workflow**. Leave **Send a Telegram test message instead of scanning** unchecked for a real scan. Check it only to test Telegram delivery.
 6. Review each run's **Compile and test the monitor** step and the source-by-source diagnostic logs.
 
