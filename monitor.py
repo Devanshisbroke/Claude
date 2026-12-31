@@ -23,8 +23,8 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parent
 STATE_PATH = ROOT / "data" / "seen.json"
 USER_AGENT = "ClaudePassRadar/2.0 (public-link monitor; github.com/Devanshisbroke/Claude)"
-TIMEOUT = 12
-READER_TIMEOUT = 18
+TIMEOUT = 8
+READER_TIMEOUT = 12
 MAX_BYTES = 3 * 1024 * 1024
 MAX_SEEN = 5000
 HEARTBEAT_HOURS = 24
