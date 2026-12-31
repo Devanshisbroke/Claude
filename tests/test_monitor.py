@@ -63,6 +63,27 @@ class FeedParsingTests(unittest.TestCase):
 
 
 class SocialPostTests(unittest.TestCase):
+    def test_finds_weekly_reddit_guest_pass_thread(self):
+        markdown = (
+            "Current thread: "
+            "https://www.reddit.com/r/claude/comments/1yxcanx/"
+            "weekly_guest_pass_thread_give_and_request_passes/"
+        )
+        self.assertIn("1yxcanx", monitor.find_reddit_thread(markdown))
+
+    @patch("monitor.http_get")
+    def test_bluesky_retries_searchposts_compatibility_route(self, get):
+        import json
+        from urllib.error import HTTPError
+        get.side_effect = [
+            HTTPError("https://public.api.bsky.app/example", 403, "Forbidden", None, None),
+            json.dumps({"posts": []}).encode("utf-8"),
+        ]
+        result = monitor.fetch_bluesky_query("claude.ai/referral")
+        self.assertTrue(result.ok)
+        self.assertEqual(get.call_count, 2)
+        self.assertIn("SEARCHPOSTS", get.call_args_list[1].args[0])
+
     def test_expands_short_x_link_even_if_another_direct_link_exists(self):
         markup = (
             b'<html><body>'
