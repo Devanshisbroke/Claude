@@ -84,6 +84,31 @@ class FreshnessTests(unittest.TestCase):
 
 
 
+
+    @patch("monitor.http_get")
+    def test_threads_api_falls_back_to_alternate_graph_host(self, get):
+        from urllib.error import HTTPError
+        get.side_effect = [
+            HTTPError("https://graph.threads.com/test", 404, "Not Found", None, None),
+            json.dumps({"data": [{
+                "text": "A Claude guest pass: https://claude.ai/referral/AbC123xyz",
+                "permalink": "https://www.threads.com/@user/post/123",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "username": "user",
+            }]}).encode("utf-8"),
+        ]
+        with patch.dict("monitor.os.environ", {"THREADS_ACCESS_TOKEN": "test-token"}):
+            result = monitor.fetch_threads_api("Claude guest pass")
+        self.assertTrue(result.ok)
+        self.assertEqual(len(result.hits), 1)
+        self.assertIn("graph.threads.net", get.call_args_list[1].args[0])
+
+    def test_threads_api_reports_missing_user_token(self):
+        with patch.dict("monitor.os.environ", {}, clear=True):
+            result = monitor.fetch_threads_api("Claude guest pass")
+        self.assertFalse(result.ok)
+        self.assertIn("Threads User Access Token", result.detail)
+
 class ValidationTests(unittest.TestCase):
     class FakeResponse:
         def __init__(self, body, url="https://claude.ai/referral/AbC123xyz", status=200):
