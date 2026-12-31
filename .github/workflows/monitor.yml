@@ -94,7 +94,7 @@ jobs:
 
           merged["updated_at"] = datetime.now(timezone.utc).isoformat()
           remote_path.parent.mkdir(parents=True, exist_ok=True)
-          remote_path.write_text(json.dumps(merged, indent=2) + "\\n")
+          remote_path.write_text(json.dumps(merged, indent=2) + "\n")
           PY
 
             git add data/seen.json
