@@ -28,7 +28,12 @@ READER_TIMEOUT = 20
 MAX_BYTES = 3 * 1024 * 1024
 MAX_SEEN = 5000
 MAX_ALERTS_PER_SCAN = 5
-MAX_POST_AGE_DAYS = 7
+MAX_POST_AGE_MINUTES = 60
+MAX_FUTURE_CLOCK_SKEW_MINUTES = 2
+MAX_ALERTS_PER_SCAN = 5
+MAX_VALIDATIONS_PER_SCAN = 10
+VALIDATION_TIMEOUT = 8
+VALIDATION_MAX_BYTES = 2 * 1024 * 1024
 HEARTBEAT_HOURS = 24
 REDDIT_REFRESH_HOURS = 6
 
@@ -762,11 +767,16 @@ def parse_published_datetime(value: str) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def is_recent_post(value: str, max_age_days: int = MAX_POST_AGE_DAYS) -> bool:
+def is_recent_post(value: str, max_age_minutes: int = MAX_POST_AGE_MINUTES) -> bool:
+    """Fail closed: a source timestamp is mandatory and must be within the last hour."""
     dt = parse_published_datetime(value)
     if dt is None:
-        return True
-    return dt >= utc_now() - timedelta(days=max_age_days)
+        return False
+    now = utc_now()
+    return (
+        now - timedelta(minutes=max_age_minutes) <= dt
+        <= now + timedelta(minutes=MAX_FUTURE_CLOCK_SKEW_MINUTES)
+    )
 
 
 def display_date(value: str) -> str:
@@ -793,6 +803,104 @@ def source_priority(source: str) -> int:
     return 5
 
 
+class ClaudeReferralRedirect(urllib.request.HTTPRedirectHandler):
+    """Never allow a referral preflight to leave Claude's own domain."""
+
+    allowed_hosts = {"claude.ai", "www.claude.ai"}
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlsplit(newurl)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or host not in self.allowed_hosts:
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def validate_referral_url(url: str) -> tuple[str, str]:
+    """Check a referral landing page once, anonymously, without signing in or submitting forms.
+
+    Returns ('valid', reason), ('invalid', reason), or ('unknown', reason).
+    Unknown results are rejected from alerts: a generic 200 page is not proof of a pass.
+    This is a landing-page preflight, not a redemption and not a guarantee against
+    another person claiming the final pass after the check.
+    """
+    canonical = extract_referrals(url)
+    if len(canonical) != 1 or canonical[0] != url:
+        return "invalid", "URL does not match the canonical Claude referral format"
+
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml",
+            "Cache-Control": "no-cache",
+        },
+        method="GET",
+    )
+    opener = urllib.request.build_opener(ClaudeReferralRedirect())
+    response = None
+    try:
+        response = opener.open(request, timeout=VALIDATION_TIMEOUT)
+        status = response.getcode()
+        final_url = response.geturl()
+        parsed_final = urllib.parse.urlsplit(final_url)
+        final_host = (parsed_final.hostname or "").lower()
+        if parsed_final.scheme != "https" or final_host not in ClaudeReferralRedirect.allowed_hosts:
+            return "unknown", "Claude redirected outside its own domain; not accepted"
+        if status < 200 or status >= 300:
+            return "unknown", f"Claude returned HTTP {status}"
+        body = response.read(VALIDATION_MAX_BYTES + 1)
+        if len(body) > VALIDATION_MAX_BYTES:
+            return "unknown", "Claude landing page exceeded the validation size limit"
+    except urllib.error.HTTPError as exc:
+        if exc.code in {404, 410}:
+            return "invalid", f"Claude returned HTTP {exc.code}"
+        return "unknown", f"Claude returned HTTP {exc.code}; active status could not be confirmed"
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        # Do not print the whole request object or any cookies/credentials.
+        return "unknown", f"Claude preflight request failed: {str(exc)[:120]}"
+    finally:
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+
+    text = clean_text(body.decode("utf-8", errors="replace")).lower()
+    invalid_markers = (
+        "this referral link is no longer valid",
+        "referral link is no longer valid",
+        "this link is no longer valid",
+        "this guest pass is no longer valid",
+        "guest pass has expired",
+        "this guest pass has expired",
+        "this link has expired",
+        "this invitation has expired",
+        "this offer is no longer available",
+        "already been redeemed",
+        "all guest passes have been redeemed",
+        "no guest passes remaining",
+        "referral link has expired",
+        "invalid referral link",
+    )
+    if any(marker in text for marker in invalid_markers):
+        return "invalid", "Claude's page explicitly says the referral is invalid, expired, or redeemed"
+
+    valid_markers = (
+        "guest pass applied",
+        "guest pass",
+        "seven-day trial",
+        "7-day trial",
+        "seven days of free access",
+        "free trial",
+    )
+    if any(marker in text for marker in valid_markers):
+        return "valid", "Claude returned its guest-pass/signup page with no invalid/expired marker"
+
+    preview = text[:160] or "empty page"
+    return "unknown", f"Claude returned HTTP 200 but no clear guest-pass confirmation ({preview})"
+
+
 def format_alert_batch(entries: list[tuple[Hit, list[str]]], queued_count: int = 0) -> str:
     lines = ["🚨 <b>CLAUDE PRO GUEST PASS LINKS FOUND</b>", ""]
     for index, (hit, other_sources) in enumerate(entries, 1):
@@ -809,8 +917,9 @@ def format_alert_batch(entries: list[tuple[Hit, list[str]]], queued_count: int =
         lines.append(f"📥 {queued_count} additional new link(s) are queued for later scans.")
     lines.extend([
         "",
-        "⚠️ <b>Availability is unverified.</b> A pass may already be redeemed or expired. "
-        "Claude requires an eligible recipient; confirm checkout displays the 7-day Pro trial.",
+        "✅ <b>Preflight:</b> Claude's guest-pass page was checked just before this alert. "
+        "First-come, first-served still applies; another person may claim the last pass before you open it. "
+        "Confirm checkout shows the 7-day Pro trial.",
     ])
     return "\n".join(lines)[:3900]
 
@@ -899,25 +1008,51 @@ def main() -> int:
     results = collect_sources(state)
     all_hits = [hit for result in results for hit in result.hits]
     fresh_hits = [hit for hit in all_hits if is_recent_post(hit.published)]
-    stale_count = len(all_hits) - len(fresh_hits)
+    undated_or_old_count = len(all_hits) - len(fresh_hits)
     grouped: dict[str, list[Hit]] = {}
     for hit in fresh_hits:
         grouped.setdefault(hit.url, []).append(hit)
 
     seen = set(state.get("seen_urls", []))
-    new_urls = [url for url in grouped if url not in seen]
+    candidate_urls = [url for url in grouped if url not in seen]
+    validation_urls = candidate_urls[:MAX_VALIDATIONS_PER_SCAN]
+    valid_groups: dict[str, list[Hit]] = {}
+    rejected_invalid = 0
+    rejected_unknown = 0
+
+    # Each unique candidate URL is fetched exactly once per scan, with no session,
+    # cookies, login, or form submission. Only an explicit guest-pass page is accepted.
+    for url in validation_urls:
+        status, reason = validate_referral_url(url)
+        log.info("Referral preflight: %s — %s", status, reason)
+        if status == "valid":
+            valid_groups[url] = grouped[url]
+        elif status == "invalid":
+            rejected_invalid += 1
+        else:
+            rejected_unknown += 1
+
+    validated_urls = list(valid_groups)
+    new_urls = validated_urls
     log.info("Source summary:\\n%s", status_summary(results))
     log.info(
-        "Referral URLs: %d; stale timestamped hits ignored: %d; new URLs: %d",
-        len(grouped), stale_count, len(new_urls),
+        "Candidates posted within 60 minutes: %d; old/undated ignored: %d; "
+        "validated active-page candidates: %d; invalid: %d; unknown/rejected: %d",
+        len(grouped), undated_or_old_count, len(validated_urls),
+        rejected_invalid, rejected_unknown,
     )
+    if len(candidate_urls) > MAX_VALIDATIONS_PER_SCAN:
+        log.info(
+            "%d fresh unseen candidates deferred because the per-scan preflight limit is %d",
+            len(candidate_urls) - MAX_VALIDATIONS_PER_SCAN, MAX_VALIDATIONS_PER_SCAN,
+        )
 
     sent_urls = []
     if new_urls:
         batch_urls = new_urls[:MAX_ALERTS_PER_SCAN]
         entries = []
         for url in batch_urls:
-            group = sorted(grouped[url], key=lambda item: source_priority(item.source))
+            group = sorted(valid_groups[url], key=lambda item: source_priority(item.source))
             entries.append((group[0], [item.source for item in group[1:]]))
         try:
             telegram_send(
@@ -928,7 +1063,7 @@ def main() -> int:
             log.error("Could not send referral batch: %s", exc)
             return 1
         sent_urls = batch_urls
-        log.info("Telegram delivered one batch containing %d referral links", len(sent_urls))
+        log.info("Telegram delivered one batch containing %d preflight-passed referral links", len(sent_urls))
 
     if sent_urls:
         state["seen_urls"] = list(state.get("seen_urls", [])) + sent_urls
