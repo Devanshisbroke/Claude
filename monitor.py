@@ -31,7 +31,7 @@ HEARTBEAT_HOURS = 24
 REDDIT_REFRESH_HOURS = 6
 
 REFERRAL_RE = re.compile(
-    r"(?i)(?:https?://)?(?:www\.)?claude\.ai/referral/([A-Za-z0-9_-]{6,64})"
+    r"(?i)(?<![A-Za-z0-9.-])(?:https?://)?(?:www\.)?claude\.ai/referral/([A-Za-z0-9_-]{6,64})(?![A-Za-z0-9_-])"
 )
 TCO_RE = re.compile(r"https?://t\.co/[A-Za-z0-9]+", re.I)
 REDDIT_THREAD_RE = re.compile(
