@@ -21,7 +21,10 @@ A Telegram alert workflow for discovering publicly shared Claude Pro guest-pass 
 - The schedule is offset from the top of the hour to reduce the chance of GitHub's documented schedule delays.
 - GitHub can still delay or drop scheduled events. Five minutes is the shortest supported interval, not a delivery guarantee.
 - Up to **five new referral URLs** are bundled into a single Telegram message per scan. Additional newly found links remain queued for later scans, preventing a flood of individual Telegram messages.
-- Timestamped posts older than seven days are ignored. Sources without a usable post date are retained but clearly labelled as undated.
+- A post must have a parseable source timestamp no more than **60 minutes old**. Older posts and posts without a trustworthy timestamp are rejected; the scanner does not substitute the scan time for a missing post time.
+- Each new canonical referral URL is opened once in an anonymous, no-cookie HTTP preflight. The bot does not log in, submit signup forms, or complete checkout. It rejects explicit expired/invalid messages and also rejects generic or inconclusive pages; only a clear guest-pass/signup page is eligible for an alert.
+- One-time preflight results are saved with the deduplication state so the bot does not repeatedly open the same invitation. A valid result can be reused for up to 10 minutes if Telegram delivery needs a retry.
+- A preflight cannot reserve a pass or guarantee that someone else will not redeem the last available pass before you tap it. There is no documented public Anthropic endpoint that reports remaining redemptions.
 - The first scan after 24 hours sends a daily health report with per-source reachability, response details, and the number of new links found.
 - If every priority X/Threads discovery route fails, the bot sends a source-outage alert, rate-limited to once every six hours.
 - Telegram sends retry temporary network, HTTP 5xx, and rate-limit failures before the run is marked failed.
@@ -35,6 +38,8 @@ https://claude.ai/referral/<referral-code>
 ```
 
 The parser accepts direct URLs in text, HTML, RSS/Atom descriptions, percent-encoded text, and supported X `t.co` redirects. It rejects lookalike domains such as `notclaude.ai`, ignores tracking query parameters when constructing the canonical URL, and de-duplicates the same invitation if it appears on multiple sources.
+
+The anonymous preflight uses a single GET to the Claude referral landing page, follows only HTTPS redirects that remain on `claude.ai`, and checks the returned page for explicit invalid/expired markers or positive guest-pass/signup language. It never supplies cookies, logs in, or submits a form. If Claude returns a login wall, challenge, generic page, HTTP error, or unclear content, the candidate is rejected rather than labelled valid. This confirms the landing page at check time only; it cannot guarantee future availability or remaining capacity.
 
 A URL match **does not prove that a pass still has redemptions available**. Guest passes can be exhausted, withdrawn, or expire. The bot does not log into Claude, redeem the invitation, or validate anyone's eligibility. Check that Claude's checkout page explicitly shows the 7-day Pro trial before entering payment details.
 
