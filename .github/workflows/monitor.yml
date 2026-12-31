@@ -1,6 +1,9 @@
 name: Claude Pass Radar
 
 on:
+  push:
+    branches:
+      - main
   # GitHub's minimum schedule is five minutes. Offset :02 to avoid the
   # high-load top-of-hour window; scheduled events can still be delayed.
   schedule:
