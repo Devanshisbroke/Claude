@@ -6,7 +6,7 @@ A Telegram alert workflow for discovering publicly shared Claude Pro guest-pass 
 
 | Priority | Source | Method | What to expect |
 |---|---|---|---|
-| 1 | X | Free Nitter-compatible search instances, Bing public-index RSS, and Jina Reader on public X search pages | Best-effort only. Free Nitter search may be cached, limited, Cloudflare-protected, or unavailable from GitHub-hosted runners. |
+| 1 | X | Free Nitter-compatible search attempts, Bing public-index RSS, Jina Reader on public search pages, and FxTwitter per-post enrichment when an indexed X status ID is found | Best-effort only. Nitter can return 403; public X pages can require login; FxTwitter can expand a known post but its global search endpoint is currently unavailable. |
 | 2 | Threads | Bing public-index RSS, Jina Reader on public search pages, optional official keyword-search API | Public indexing can lag. Official search of other people's posts requires Meta's advanced `threads_keyword_search` permission. |
 | 3 | Reddit | Discover the current r/Claude weekly Guest Pass Thread and read its public page through Jina Reader | The old RSS method is no longer used. Access to Reddit pages can still be blocked or incomplete. |
 | 4 | Bluesky | Public AppView search API with multiple host/route fallbacks | Currently the most consistent API-based fallback in our tests; public API availability can vary. |
