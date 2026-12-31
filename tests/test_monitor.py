@@ -84,6 +84,38 @@ class SocialPostTests(unittest.TestCase):
         )
         self.assertIn("1yxcanx", monitor.find_reddit_thread(markdown))
 
+
+    @patch("monitor.http_get")
+    def test_fxtwitter_expands_post_entities_for_claude_referral(self, get):
+        payload = {
+            "code": 200,
+            "status": {
+                "type": "status",
+                "url": "https://x.com/example/status/123456789",
+                "text": "I have a Claude guest pass. Link in the post.",
+                "created_at": "Wed, 31 Dec 2026 10:00:00 +0000",
+                "author": {"screen_name": "example"},
+                "entities": {
+                    "urls": [{
+                        "url": "https://t.co/abc123",
+                        "expanded_url": "https://claude.ai/referral/AbC123xyz?source=x",
+                    }]
+                },
+            },
+        }
+        get.return_value = json.dumps(payload).encode("utf-8")
+        hits = monitor.fetch_fxtwitter_post(
+            "https://x.com/example/status/123456789",
+            "X test",
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].url, "https://claude.ai/referral/AbC123xyz")
+        self.assertEqual(hits[0].source, "X test")
+        self.assertEqual(
+            get.call_args.args[0],
+            "https://api.fxtwitter.com/2/status/123456789",
+        )
+
     @patch("monitor.http_get")
     def test_bluesky_retries_searchposts_compatibility_route(self, get):
         get.side_effect = [
