@@ -670,6 +670,7 @@ def load_state() -> dict:
     default = {
         "updated_at": None,
         "seen_urls": [],
+        "referral_checks": {},
         "reddit_thread_url": "",
         "reddit_thread_checked_at": "",
         "last_heartbeat_at": "",
@@ -681,6 +682,8 @@ def load_state() -> dict:
             default.update(saved)
         if not isinstance(default.get("seen_urls"), list):
             default["seen_urls"] = []
+        if not isinstance(default.get("referral_checks"), dict):
+            default["referral_checks"] = {}
         return default
     except FileNotFoundError:
         return default
@@ -695,6 +698,9 @@ def save_state(state: dict) -> None:
     state["seen_urls"] = list(dict.fromkeys(
         item for item in state.get("seen_urls", []) if isinstance(item, str)
     ))[-MAX_SEEN:]
+    if not isinstance(state.get("referral_checks"), dict):
+        state["referral_checks"] = {}
+    state["referral_checks"] = dict(list(state["referral_checks"].items())[-MAX_SEEN:])
     temporary = STATE_PATH.with_suffix(".tmp")
     temporary.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     temporary.replace(STATE_PATH)
@@ -817,12 +823,13 @@ class ClaudeReferralRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def validate_referral_url(url: str) -> tuple[str, str]:
-    """Check a referral landing page once, anonymously, without signing in or submitting forms.
+    """Load a referral landing page once, anonymously, without signing in or submitting forms.
 
     Returns ('valid', reason), ('invalid', reason), or ('unknown', reason).
     Unknown results are rejected from alerts: a generic 200 page is not proof of a pass.
-    This is a landing-page preflight, not a redemption and not a guarantee against
-    another person claiming the final pass after the check.
+    This only checks the public landing page; it does not complete signup, login, or checkout.
+    Anthropic does not document a public validity endpoint, so the check cannot guarantee
+    the link will remain available after this first-come, first-served preflight.
     """
     canonical = extract_referrals(url)
     if len(canonical) != 1 or canonical[0] != url:
@@ -1019,11 +1026,29 @@ def main() -> int:
     valid_groups: dict[str, list[Hit]] = {}
     rejected_invalid = 0
     rejected_unknown = 0
+    validation_cache = state.get("referral_checks", {})
 
-    # Each unique candidate URL is fetched exactly once per scan, with no session,
-    # cookies, login, or form submission. Only an explicit guest-pass page is accepted.
+    # Each URL is preflighted once and the result is persisted. Valid results may
+    # be reused for a short Telegram-delivery retry window; no repeat page opens.
     for url in validation_urls:
-        status, reason = validate_referral_url(url)
+        cached = validation_cache.get(url)
+        if isinstance(cached, dict):
+            status = cached.get("status", "unknown")
+            checked_at = parse_published_datetime(cached.get("checked_at", ""))
+            cache_age = utc_now() - checked_at if checked_at else timedelta(days=999)
+            if status == "valid" and cache_age <= timedelta(minutes=10):
+                reason = "reused recent one-time preflight; link was not opened again"
+            else:
+                status = "unknown"
+                reason = "this referral URL was already preflighted; it will not be opened again"
+        else:
+            status, reason = validate_referral_url(url)
+            validation_cache[url] = {
+                "checked_at": iso_now(),
+                "status": status,
+                "reason": reason[:220],
+            }
+
         log.info("Referral preflight: %s — %s", status, reason)
         if status == "valid":
             valid_groups[url] = grouped[url]
@@ -1032,12 +1057,13 @@ def main() -> int:
         else:
             rejected_unknown += 1
 
+    state["referral_checks"] = validation_cache
     validated_urls = list(valid_groups)
     new_urls = validated_urls
     log.info("Source summary:\\n%s", status_summary(results))
     log.info(
         "Candidates posted within 60 minutes: %d; old/undated ignored: %d; "
-        "validated active-page candidates: %d; invalid: %d; unknown/rejected: %d",
+        "preflight-passed: %d; invalid: %d; unknown/rejected: %d",
         len(grouped), undated_or_old_count, len(validated_urls),
         rejected_invalid, rejected_unknown,
     )
