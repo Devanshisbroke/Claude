@@ -24,9 +24,11 @@ ROOT = Path(__file__).resolve().parent
 STATE_PATH = ROOT / "data" / "seen.json"
 USER_AGENT = "ClaudePassRadar/2.0 (public-link monitor; github.com/Devanshisbroke/Claude)"
 TIMEOUT = 8
-READER_TIMEOUT = 12
+READER_TIMEOUT = 20
 MAX_BYTES = 3 * 1024 * 1024
 MAX_SEEN = 5000
+MAX_ALERTS_PER_SCAN = 5
+MAX_POST_AGE_DAYS = 7
 HEARTBEAT_HOURS = 24
 REDDIT_REFRESH_HOURS = 6
 
@@ -239,19 +241,24 @@ def fetch_reader(target_url: str, source: str) -> SourceResult:
         )
         text = body.decode("utf-8", errors="replace")
         # Treat login walls and anti-bot challenges as a failed source, not a successful empty search.
+        preview = clean_text(text)[:170]
         blocked_markers = (
             "log in to continue", "sign in to continue", "verify you are human",
             "captcha", "enable javascript", "temporarily blocked", "rate limit exceeded",
-            "something went wrong. try again",
+            "something went wrong. try again", "log in to x", "sign in to x",
+            "log in to threads", "sign in to threads", "join threads", "log in to reddit",
+            "sign in to reddit", "access denied", "cloudflare turnstile",
+            "this page is not available", "this content is not available",
         )
         lower_text = text.lower()
         if any(marker in lower_text for marker in blocked_markers):
-            return SourceResult(source, False, "public page returned a login/challenge/rate-limit screen", [], text)
-        hits = make_hits([text], source, target_url, source, clean_text(text))
-        # Jina Reader may put destinations in its links summary or Markdown link targets.
+            return SourceResult(source, False, f"public page returned a login/challenge screen: {preview}", [], text)
+        if len(preview) < 35:
+            return SourceResult(source, False, f"reader returned too little public content: {preview or 'empty response'}", [], text)
+        hits = make_hits([text], source, target_url, source, preview)
         if not hits:
-            hits = make_hits([urllib.parse.unquote(text)], source, target_url, source, clean_text(text))
-        return SourceResult(source, True, f"reader returned {len(body)} bytes; {len(hits)} referral URLs", hits, text)
+            hits = make_hits([urllib.parse.unquote(text)], source, target_url, source, preview)
+        return SourceResult(source, True, f"{len(body)} bytes; {len(hits)} referral URLs; preview: {preview}", hits, text)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         log.warning("%s unavailable: %s", source, exc)
         return SourceResult(source, False, str(exc)[:180])
@@ -327,7 +334,7 @@ def fetch_nitter_search() -> SourceResult:
     Teapawt free search can be cached/community-limited; this is not full live X access.
     """
     queries = ["claude.ai/referral", '"Claude guest pass"', '"Claude Pro" "free week"']
-    hosts = ["https://xitter.cf", "https://nitter.cf"]
+    hosts = ["https://nitter.gq", "https://xitter.gq", "https://xitter.cf"]
     hits: list[Hit] = []
     successful = 0
     notes = []
@@ -539,6 +546,12 @@ def collect_sources(state: dict) -> list[SourceResult]:
     # Reddit search RSS was shut down. Read the subreddit search page and weekly thread instead.
     results.append(fetch_reddit(state))
 
+    # Public Telegram channels are a useful secondary source; only indexed public posts are visible.
+    results.append(fetch_bing(
+        '(site:t.me OR site:telegram.me) ("claude.ai/referral" OR "Claude guest pass" OR "Claude Pro free week")',
+        "Telegram public-channel index",
+    ))
+
     # Bluesky is a free public API and works as an additional discovery source.
     results.append(fetch_bluesky_query("claude.ai/referral"))
     results.append(fetch_bluesky_query('"Claude guest pass"'))
@@ -600,44 +613,79 @@ def telegram_send(token: str, chat_id: str, message: str) -> None:
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-            result = json.loads(response.read(1024 * 1024))
-    except urllib.error.HTTPError as exc:
-        # Never print the HTTPError itself: its URL contains the bot token.
+
+    for attempt in range(3):
+        request = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+            method="POST",
+        )
         try:
-            detail = json.loads(exc.read(64 * 1024)).get("description", "Unknown Telegram error")
-        except (ValueError, OSError, AttributeError):
-            detail = "Telegram rejected the request; response body could not be parsed"
-        raise RuntimeError(f"Telegram rejected the message (HTTP {exc.code}): {detail}") from None
-    if not result.get("ok"):
-        raise RuntimeError(f"Telegram rejected the message: {result.get('description', 'unknown error')}")
+            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+                result = json.loads(response.read(1024 * 1024))
+            if result.get("ok"):
+                return
+            description = result.get("description", "unknown Telegram error")
+            if result.get("error_code") == 429 and attempt < 2:
+                retry_after = result.get("parameters", {}).get("retry_after", 2)
+                time.sleep(min(max(int(retry_after), 1), 20))
+                continue
+            raise RuntimeError(f"Telegram rejected the message: {description}")
+        except urllib.error.HTTPError as exc:
+            # Never print the HTTPError itself: its URL contains the bot token.
+            try:
+                response_data = json.loads(exc.read(64 * 1024))
+                detail = response_data.get("description", "Unknown Telegram error")
+                retry_after = response_data.get("parameters", {}).get("retry_after", 2)
+            except (ValueError, OSError, AttributeError):
+                detail, retry_after = "Telegram rejected the request", 2
+            if (exc.code == 429 or exc.code >= 500) and attempt < 2:
+                time.sleep(min(max(int(retry_after), 1), 20) if exc.code == 429 else 2 ** attempt)
+                continue
+            raise RuntimeError(f"Telegram rejected the message (HTTP {exc.code}): {detail}") from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt < 2:
+                time.sleep(2 ** attempt)
+                continue
+            raise RuntimeError("Telegram network connection failed after three attempts") from None
+
+    raise RuntimeError("Telegram send failed after three attempts")
 
 
 def esc(value: str) -> str:
     return html.escape(value or "", quote=True)
 
 
-def display_date(value: str) -> str:
+def parse_published_datetime(value: str) -> datetime | None:
     if not value:
-        return "Not provided by source"
+        return None
     try:
         dt = email.utils.parsedate_to_datetime(value)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc).strftime("%d %b %Y, %H:%M UTC")
     except (TypeError, ValueError, OverflowError):
         try:
             dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            return dt.astimezone(timezone.utc).strftime("%d %b %Y, %H:%M UTC")
         except (TypeError, ValueError, OverflowError):
-            return value[:80]
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def is_recent_post(value: str, max_age_days: int = MAX_POST_AGE_DAYS) -> bool:
+    dt = parse_published_datetime(value)
+    if dt is None:
+        return True
+    return dt >= utc_now() - timedelta(days=max_age_days)
+
+
+def display_date(value: str) -> str:
+    if not value:
+        return "Not provided by source"
+    dt = parse_published_datetime(value)
+    if dt is not None:
+        return dt.strftime("%d %b %Y, %H:%M UTC")
+    return value[:80]
 
 
 def source_priority(source: str) -> int:
@@ -650,28 +698,29 @@ def source_priority(source: str) -> int:
         return 2
     if "bluesky" in value:
         return 3
-    return 4
+    if "telegram" in value:
+        return 4
+    return 5
 
 
-def format_alert(hit: Hit, other_sources: list[str]) -> str:
-    source_names = list(dict.fromkeys([hit.source, *other_sources]))
-    lines = [
-        "🚨 <b>CLAUDE PRO GUEST PASS FOUND</b>",
-        "",
-        f'🎟 <a href="{esc(hit.url)}">OPEN REFERRAL LINK</a>',
-        f"🔎 <b>Found on:</b> {esc(', '.join(source_names))}",
-        f"🕒 <b>Post date:</b> {esc(display_date(hit.published))}",
-    ]
-    if hit.post_url.startswith(("https://", "http://")):
-        lines.append(f'🗨 <b>Original post:</b> <a href="{esc(hit.post_url)}">Open source</a>')
-    if hit.title:
-        lines.append(f"<b>Post:</b> {esc(hit.title[:200])}")
-    if hit.excerpt:
-        lines.extend(["", esc(hit.excerpt[:450])])
+def format_alert_batch(entries: list[tuple[Hit, list[str]]], queued_count: int = 0) -> str:
+    lines = ["🚨 <b>CLAUDE PRO GUEST PASS LINKS FOUND</b>", ""]
+    for index, (hit, other_sources) in enumerate(entries, 1):
+        sources = list(dict.fromkeys([hit.source, *other_sources]))
+        lines.append(f'{index}. 🎟 <a href="{esc(hit.url)}">OPEN REFERRAL LINK</a>')
+        lines.append(f"   🔎 {esc(', '.join(sources))}")
+        lines.append(f"   🕒 {esc(display_date(hit.published))}")
+        if hit.post_url.startswith(("https://", "http://")):
+            lines.append(f'   🗨 <a href="{esc(hit.post_url)}">Original post</a>')
+        if hit.title and hit.title != "Claude guest-pass mention":
+            lines.append(f"   <i>{esc(hit.title[:150])}</i>")
+        lines.append("")
+    if queued_count:
+        lines.append(f"📥 {queued_count} additional new link(s) are queued for later scans.")
     lines.extend([
         "",
-        "⚠️ <b>Unverified availability:</b> the pass may be expired or already redeemed. "
-        "Claude requires an eligible recipient; confirm that checkout explicitly shows the 7-day Pro trial.",
+        "⚠️ <b>Availability is unverified.</b> A pass may already be redeemed or expired. "
+        "Claude requires an eligible recipient; confirm checkout displays the 7-day Pro trial.",
     ])
     return "\n".join(lines)[:3900]
 
