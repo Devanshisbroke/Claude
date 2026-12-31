@@ -1,8 +1,10 @@
 name: Claude Pass Radar
 
 on:
+  # GitHub's minimum schedule is five minutes. Offset :02 to avoid the
+  # high-load top-of-hour window; scheduled events can still be delayed.
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '2/5 * * * *'
   workflow_dispatch:
     inputs:
       test_notification:
@@ -21,17 +23,22 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
       - name: Check out monitor and saved state
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+
+      - name: Compile and test the monitor
+        run: |
+          python -m py_compile monitor.py
+          python -m unittest discover -s tests -v
 
       - name: Search public sources and notify Telegram
         env:
@@ -49,6 +56,6 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/seen.json
           if ! git diff --cached --quiet; then
-            git commit -m "chore: update referral alert deduplication state"
+            git commit -m "chore: update referral alert state"
             git push
           fi
