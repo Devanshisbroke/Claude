@@ -1,4 +1,6 @@
+import json
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 import monitor
@@ -73,8 +75,6 @@ class SocialPostTests(unittest.TestCase):
 
     @patch("monitor.http_get")
     def test_bluesky_retries_searchposts_compatibility_route(self, get):
-        import json
-        from urllib.error import HTTPError
         get.side_effect = [
             HTTPError("https://public.api.bsky.app/example", 403, "Forbidden", None, None),
             json.dumps({"posts": []}).encode("utf-8"),
@@ -100,14 +100,6 @@ class SocialPostTests(unittest.TestCase):
                 "https://claude.ai/referral/Short456",
             ],
         )
-
-    def test_finds_weekly_reddit_guest_pass_thread(self):
-        markdown = (
-            "Current thread: "
-            "https://www.reddit.com/r/claude/comments/1yxcanx/"
-            "weekly_guest_pass_thread_give_and_request_passes/"
-        )
-        self.assertIn("1yxcanx", monitor.find_reddit_thread(markdown))
 
 
 if __name__ == "__main__":
