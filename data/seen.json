@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-31T16:12:11.224492+00:00",
+  "updated_at": "2026-12-31T16:12:35.527088+00:00",
   "seen_urls": [
     "https://claude.ai/referral/5RbgNkVGuQ",
     "https://claude.ai/referral/uMQRj27xEQ",
@@ -12,5 +12,6 @@
   "reddit_thread_url": "https://www.reddit.com/r/claude/comments/1yxcanx/weekly_guest_pass_thread_give_and_request_passes/",
   "reddit_thread_checked_at": "2026-12-31T15:58:04.733080+00:00",
   "last_heartbeat_at": "2026-12-31T15:58:10.581794+00:00",
-  "last_source_warning_at": ""
+  "last_source_warning_at": "",
+  "referral_checks": {}
 }
