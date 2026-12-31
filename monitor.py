@@ -62,6 +62,7 @@ class SourceResult:
     ok: bool
     detail: str
     hits: list[Hit] = field(default_factory=list)
+    raw_text: str = ""
 
 
 class PageParser(HTMLParser):
@@ -237,11 +238,20 @@ def fetch_reader(target_url: str, source: str) -> SourceResult:
             timeout=READER_TIMEOUT,
         )
         text = body.decode("utf-8", errors="replace")
+        # Treat login walls and anti-bot challenges as a failed source, not a successful empty search.
+        blocked_markers = (
+            "log in to continue", "sign in to continue", "verify you are human",
+            "captcha", "enable javascript", "temporarily blocked", "rate limit exceeded",
+            "something went wrong. try again",
+        )
+        lower_text = text.lower()
+        if any(marker in lower_text for marker in blocked_markers):
+            return SourceResult(source, False, "public page returned a login/challenge/rate-limit screen", [], text)
         hits = make_hits([text], source, target_url, source, clean_text(text))
         # Jina Reader may put destinations in its links summary or Markdown link targets.
         if not hits:
             hits = make_hits([urllib.parse.unquote(text)], source, target_url, source, clean_text(text))
-        return SourceResult(source, True, f"reader returned {len(body)} bytes; {len(hits)} referral URLs", hits)
+        return SourceResult(source, True, f"reader returned {len(body)} bytes; {len(hits)} referral URLs", hits, text)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         log.warning("%s unavailable: %s", source, exc)
         return SourceResult(source, False, str(exc)[:180])
@@ -298,13 +308,18 @@ def parse_nitter_page(page: bytes, query: str) -> list[Hit]:
         f"X search: {query}",
         parser.text[:650],
     )
-    if hits:
-        return hits
-
+    # Expand t.co URLs even when another result already contains a direct referral.
     for short_url in find_tco_links(raw, parser.text, *parser.links):
         expanded = expand_tco(short_url)
-        hits.extend(make_hits([expanded], "X (expanded t.co link)", "", f"X search: {query}", parser.text[:650]))
-    return hits
+        hits.extend(make_hits(
+            [expanded], "X (expanded t.co link)", "",
+            f"X search: {query}", parser.text[:650]
+        ))
+    # De-duplicate without discarding the first source/context.
+    unique = {}
+    for hit in hits:
+        unique.setdefault(hit.url, hit)
+    return list(unique.values())
 
 
 def fetch_nitter_search() -> SourceResult:
@@ -345,39 +360,54 @@ def fetch_nitter_search() -> SourceResult:
 
 
 def fetch_bluesky_query(query: str) -> SourceResult:
-    # This endpoint spelling/host is intentional: the older public.api endpoint
-    # has returned 403s. Community reports identify api.bsky.app + lowercase searchposts.
-    url = "https://api.bsky.app/xrpc/app.bsky.feed.searchposts?" + urllib.parse.urlencode({
-        "q": query,
-        "sort": "latest",
-        "limit": "100",
-    })
-    try:
-        payload = json.loads(http_get(url, {"Accept": "application/json"}, 2 * 1024 * 1024))
-        posts = payload.get("posts", [])
-        hits: list[Hit] = []
-        for post in posts:
-            record = post.get("record", {})
-            body = record.get("text", "")
-            embed = record.get("embed") or post.get("embed") or {}
-            external = embed.get("external", {}) if isinstance(embed, dict) else {}
-            urls = [body, external.get("uri", "")]
-            for facet in record.get("facets", []) or []:
-                for feature in facet.get("features", []) or []:
-                    if feature.get("$type", "").endswith("#link"):
-                        urls.append(feature.get("uri", ""))
-            author = post.get("author", {}).get("handle", "unknown")
-            post_uri = post.get("uri", "")
-            post_id = post_uri.rsplit("/", 1)[-1]
-            post_url = f"https://bsky.app/profile/{author}/post/{post_id}" if post_id else "https://bsky.app"
-            published = record.get("createdAt", "")
-            hits.extend(make_hits(
-                urls, "Bluesky", post_url, f"Post by @{author}", clean_text(body), published
-            ))
-        return SourceResult(f"Bluesky ({query})", True, f"{len(posts)} posts; {len(hits)} referral URLs", hits)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
-        log.warning("Bluesky query failed: %s", exc)
-        return SourceResult(f"Bluesky ({query})", False, str(exc)[:180])
+    # The public AppView API is documented, but community reports show occasional 403
+    # responses from particular hosts/routes. Try the documented host first, then
+    # the uppercase lexicon path on alternate hosts as a compatibility fallback.
+    params = urllib.parse.urlencode({"q": query, "sort": "latest", "limit": "100"})
+    endpoints = [
+        "https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts?" + params,
+        "https://public.api.bsky.app/xrpc/app.bsky.feed.SEARCHPOSTS?" + params,
+        "https://api.bsky.app/xrpc/app.bsky.feed.SEARCHPOSTS?" + params,
+        "https://api.bsky.app/xrpc/app.bsky.feed.searchPosts?" + params,
+    ]
+    last_error = None
+    payload = None
+    for endpoint in endpoints:
+        try:
+            payload = json.loads(http_get(endpoint, {"Accept": "application/json"}, 2 * 1024 * 1024))
+            break
+        except urllib.error.HTTPError as exc:
+            last_error = f"HTTP {exc.code} from {urllib.parse.urlsplit(endpoint).netloc}"
+            continue
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
+            last_error = str(exc)[:150]
+            continue
+
+    if payload is None:
+        log.warning("Bluesky query failed: %s", last_error or "all endpoint variants failed")
+        return SourceResult(f"Bluesky ({query})", False, last_error or "all endpoint variants failed")
+
+    posts = payload.get("posts", [])
+    hits: list[Hit] = []
+    for post in posts:
+        record = post.get("record", {})
+        body = record.get("text", "")
+        embed = record.get("embed") or post.get("embed") or {}
+        external = embed.get("external", {}) if isinstance(embed, dict) else {}
+        urls = [body, external.get("uri", "")]
+        for facet in record.get("facets", []) or []:
+            for feature in facet.get("features", []) or []:
+                if feature.get("$type", "").endswith("#link"):
+                    urls.append(feature.get("uri", ""))
+        author = post.get("author", {}).get("handle", "unknown")
+        post_uri = post.get("uri", "")
+        post_id = post_uri.rsplit("/", 1)[-1]
+        post_url = f"https://bsky.app/profile/{author}/post/{post_id}" if post_id else "https://bsky.app"
+        published = record.get("createdAt", "")
+        hits.extend(make_hits(
+            urls, "Bluesky", post_url, f"Post by @{author}", clean_text(body), published
+        ))
+    return SourceResult(f"Bluesky ({query})", True, f"{len(posts)} posts; {len(hits)} referral URLs", hits)
 
 
 def fetch_threads_api(query: str) -> SourceResult:
@@ -447,11 +477,9 @@ def fetch_reddit(state: dict) -> SourceResult:
         )
         search_result = fetch_reader(search_url, "Reddit weekly thread discovery")
         if search_result.ok:
-            found_thread = find_reddit_thread(search_result.detail + " " + " ".join(
-                hit.post_url for hit in search_result.hits
-            ))
-            # Search content is held in the temporary detail field only when discovery succeeds.
-            # If no URL was detected from the result page, retain the last known thread.
+            found_thread = find_reddit_thread(search_result.raw_text)
+            # If the current thread URL is not exposed in the search result, retain
+            # the last known one and use the known active-thread fallback below.
             if found_thread:
                 thread_url = found_thread
                 state["reddit_thread_url"] = thread_url
