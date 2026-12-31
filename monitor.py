@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude Pass Radar: free public-source search and Telegram notifications."""
+"""Claude Pass Radar: free public-source guest-pass monitoring with Telegram alerts."""
 
 from __future__ import annotations
 
@@ -14,18 +14,30 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent
 STATE_PATH = ROOT / "data" / "seen.json"
-USER_AGENT = "ClaudePassRadar/1.0 (public feed monitor)"
-TIMEOUT = 20
-MAX_BYTES = 4 * 1024 * 1024
+USER_AGENT = "ClaudePassRadar/2.0 (public-link monitor; github.com/Devanshisbroke/Claude)"
+TIMEOUT = 12
+READER_TIMEOUT = 18
+MAX_BYTES = 3 * 1024 * 1024
 MAX_SEEN = 5000
-REFERRAL_RE = re.compile(r"(?i)(?:https?://)?(?:www\.)?claude\.ai/referral/([A-Za-z0-9_-]{5,})")
+HEARTBEAT_HOURS = 24
+REDDIT_REFRESH_HOURS = 6
+
+REFERRAL_RE = re.compile(
+    r"(?i)(?:https?://)?(?:www\.)?claude\.ai/referral/([A-Za-z0-9_-]{6,64})"
+)
+TCO_RE = re.compile(r"https?://t\.co/[A-Za-z0-9]+", re.I)
+REDDIT_THREAD_RE = re.compile(
+    r"https?://(?:www\.)?reddit\.com/r/claude/comments/[a-z0-9]+/[^\s\])>\"']*",
+    re.I,
+)
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -38,64 +50,112 @@ log = logging.getLogger("claude-pass-radar")
 class Hit:
     url: str
     source: str
-    post_url: str
-    title: str
-    excerpt: str
+    post_url: str = ""
+    title: str = "Claude guest-pass mention"
+    excerpt: str = ""
     published: str = ""
 
 
-class TextExtractor(HTMLParser):
+@dataclass
+class SourceResult:
+    name: str
+    ok: bool
+    detail: str
+    hits: list[Hit] = field(default_factory=list)
+
+
+class PageParser(HTMLParser):
+    """Extract visible page text and anchor URLs without executing page scripts."""
+
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.parts = []
+        self.text_parts: list[str] = []
+        self.links: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() == "a":
+            href = dict(attrs).get("href")
+            if href:
+                self.links.append(html.unescape(href))
 
     def handle_data(self, data):
         if data:
-            self.parts.append(data)
+            self.text_parts.append(data)
 
-    def handle_starttag(self, tag, attrs):
-        for key, value in attrs:
-            if key.lower() in {"href", "content"} and value:
-                self.parts.append(value)
+    @property
+    def text(self):
+        return re.sub(r"\s+", " ", " ".join(self.text_parts)).strip()
 
 
-def clean_text(value):
-    parser = TextExtractor()
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso_now() -> str:
+    return utc_now().isoformat()
+
+
+def clean_text(value: str) -> str:
+    parser = PageParser()
     try:
         parser.feed(value or "")
         parser.close()
-        result = " ".join(parser.parts)
+        result = parser.text or value or ""
     except Exception:
         result = re.sub(r"<[^>]+>", " ", value or "")
     return re.sub(r"\s+", " ", html.unescape(result)).strip()
 
 
-def extract_referrals(*values):
-    found = []
+def canonical_referral(code: str) -> str:
+    return f"https://claude.ai/referral/{code}"
+
+
+def extract_referrals(*values: str) -> list[str]:
+    """Find only genuine Claude referral URL shapes, including HTML/encoded links."""
+    found: list[str] = []
     for value in values:
-        for match in REFERRAL_RE.finditer(html.unescape(value or "")):
-            url = f"https://claude.ai/referral/{match.group(1)}"
-            if url not in found:
-                found.append(url)
+        if not value:
+            continue
+        candidates = [html.unescape(str(value))]
+        candidates.append(urllib.parse.unquote(candidates[0]))
+        for candidate in candidates:
+            for match in REFERRAL_RE.finditer(candidate):
+                url = canonical_referral(match.group(1))
+                if url not in found:
+                    found.append(url)
     return found
 
 
-def http_get(url, headers=None, max_bytes=MAX_BYTES):
+def make_hits(
+    values: list[str],
+    source: str,
+    post_url: str = "",
+    title: str = "Claude guest-pass mention",
+    excerpt: str = "",
+    published: str = "",
+) -> list[Hit]:
+    output = []
+    for url in extract_referrals(*values):
+        output.append(Hit(url, source, post_url, title, excerpt[:700], published))
+    return output
+
+
+def http_get(url: str, headers: dict | None = None, max_bytes: int = MAX_BYTES, timeout: int = TIMEOUT) -> bytes:
     request_headers = {
         "User-Agent": USER_AGENT,
-        "Accept": "application/rss+xml, application/atom+xml, application/xml, application/json, */*",
+        "Accept": "text/html,application/rss+xml,application/atom+xml,application/xml,application/json,text/plain,*/*",
     }
     if headers:
         request_headers.update(headers)
     request = urllib.request.Request(url, headers=request_headers)
-    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         data = response.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError(f"Response exceeded {max_bytes} bytes")
     return data
 
 
-def child_text(node, names):
+def child_text(node, names: set[str]) -> str:
     for child in node.iter():
         name = child.tag.rsplit("}", 1)[-1].lower()
         if name in names and child.text:
@@ -103,146 +163,408 @@ def child_text(node, names):
     return ""
 
 
-def parse_feed(xml_bytes, source):
-    try:
-        root = ET.fromstring(xml_bytes)
-    except ET.ParseError as exc:
-        raise ValueError(f"Invalid feed XML: {exc}") from exc
+def parse_feed(xml_bytes: bytes, source: str) -> tuple[list[Hit], int, list[dict]]:
+    """Parse RSS/Atom and return referral hits, item count, and normalized feed items."""
+    root = ET.fromstring(xml_bytes)
+    hits: list[Hit] = []
+    items: list[dict] = []
+    count = 0
 
-    hits = []
     for item in root.iter():
         tag = item.tag.rsplit("}", 1)[-1].lower()
         if tag not in {"item", "entry"}:
             continue
+        count += 1
         title = child_text(item, {"title"})
         description = child_text(item, {"description", "summary", "content", "encoded"})
-        post_url = child_text(item, {"link", "guid", "id"})
-        if not post_url:
+        link = child_text(item, {"link", "guid", "id"})
+        if not link:
             for child in item:
                 if child.tag.rsplit("}", 1)[-1].lower() == "link":
-                    post_url = child.attrib.get("href", "")
+                    link = child.attrib.get("href", "")
                     break
         published = child_text(item, {"pubdate", "published", "updated", "date"})
-        for referral in extract_referrals(title, description, post_url):
-            hits.append(Hit(
-                referral, source, post_url,
-                clean_text(title)[:300] or "Claude guest-pass mention",
-                clean_text(description)[:650], published,
-            ))
-    return hits
+        items.append({
+            "title": clean_text(title),
+            "description": clean_text(description),
+            "raw_description": description,
+            "link": link,
+            "published": published,
+        })
+        hits.extend(make_hits(
+            [title, description, link],
+            source,
+            link,
+            clean_text(title)[:250] or "Claude guest-pass mention",
+            clean_text(description),
+            published,
+        ))
+    return hits, count, items
 
 
-def fetch_feed(url, source):
-    try:
-        return parse_feed(http_get(url), source)
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
-        log.warning("%s unavailable: %s", source, exc)
-        return []
-
-
-def bing_rss(query):
-    params = urllib.parse.urlencode({"q": query, "format": "rss", "setmkt": "en-IN"})
+def bing_rss_url(query: str) -> str:
+    params = urllib.parse.urlencode({
+        "q": query,
+        "format": "rss",
+        "setmkt": "en-IN",
+    })
     return "https://www.bing.com/search?" + params
 
 
-def fetch_bluesky():
-    query = urllib.parse.urlencode({"q": '"claude.ai/referral"', "sort": "latest", "limit": "100"})
-    url = "https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts?" + query
+def fetch_bing(query: str, source: str) -> SourceResult:
     try:
-        payload = json.loads(http_get(url, {"Accept": "application/json"}, 2 * 1024 * 1024))
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError, json.JSONDecodeError) as exc:
-        log.warning("Bluesky unavailable: %s", exc)
-        return []
-    hits = []
-    for post in payload.get("posts", []):
-        record = post.get("record", {})
-        body = record.get("text", "")
-        author = post.get("author", {}).get("handle", "unknown")
-        uri = post.get("uri", "")
-        post_id = uri.rsplit("/", 1)[-1]
-        post_url = f"https://bsky.app/profile/{author}/post/{post_id}" if post_id else "https://bsky.app"
-        for referral in extract_referrals(body):
-            hits.append(Hit(referral, "Bluesky", post_url, f"Post by @{author}", clean_text(body)[:650], record.get("createdAt", "")))
+        body = http_get(bing_rss_url(query), max_bytes=2 * 1024 * 1024)
+        hits, item_count, _ = parse_feed(body, source)
+        return SourceResult(source, True, f"{item_count} indexed results; {len(hits)} referral URLs", hits)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, ET.ParseError) as exc:
+        log.warning("%s failed: %s", source, exc)
+        return SourceResult(source, False, str(exc)[:180])
+
+
+def fetch_reader(target_url: str, source: str) -> SourceResult:
+    """Use Jina Reader's keyless public-reader allowance (20 requests/minute)."""
+    reader_url = "https://r.jina.ai/" + target_url
+    try:
+        body = http_get(
+            reader_url,
+            headers={
+                "Accept": "text/plain",
+                "X-Engine": "browser",
+                "X-Return-Format": "text",
+                "X-With-Links-Summary": "true",
+            },
+            max_bytes=MAX_BYTES,
+            timeout=READER_TIMEOUT,
+        )
+        text = body.decode("utf-8", errors="replace")
+        hits = make_hits([text], source, target_url, source, clean_text(text))
+        # Jina Reader may put destinations in its links summary or Markdown link targets.
+        if not hits:
+            hits = make_hits([urllib.parse.unquote(text)], source, target_url, source, clean_text(text))
+        return SourceResult(source, True, f"reader returned {len(body)} bytes; {len(hits)} referral URLs", hits)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        log.warning("%s unavailable: %s", source, exc)
+        return SourceResult(source, False, str(exc)[:180])
+
+
+class ClaudeOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """Allow t.co expansion only when the redirect chain stays on t.co/Claude domains."""
+
+    allowed = {"t.co", "www.t.co", "claude.ai", "www.claude.ai"}
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        host = (urllib.parse.urlsplit(newurl).hostname or "").lower()
+        if host not in self.allowed or not newurl.startswith("https://"):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def expand_tco(url: str) -> str:
+    try:
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": USER_AGENT, "Range": "bytes=0-0"},
+            method="GET",
+        )
+        opener = urllib.request.build_opener(ClaudeOnlyRedirect())
+        with opener.open(request, timeout=6) as response:
+            final = response.geturl()
+            host = (urllib.parse.urlsplit(final).hostname or "").lower()
+            if host in {"claude.ai", "www.claude.ai"}:
+                return final
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pass
+    return ""
+
+
+def find_tco_links(*values: str) -> list[str]:
+    found = []
+    for value in values:
+        for link in TCO_RE.findall(html.unescape(value or "")):
+            if link not in found:
+                found.append(link)
+    return found[:8]
+
+
+def parse_nitter_page(page: bytes, query: str) -> list[Hit]:
+    raw = page.decode("utf-8", errors="replace")
+    parser = PageParser()
+    parser.feed(raw)
+    parser.close()
+    hits = make_hits(
+        [raw, parser.text, *parser.links],
+        "X (public Nitter search)",
+        "",
+        f"X search: {query}",
+        parser.text[:650],
+    )
+    if hits:
+        return hits
+
+    for short_url in find_tco_links(raw, parser.text, *parser.links):
+        expanded = expand_tco(short_url)
+        hits.extend(make_hits([expanded], "X (expanded t.co link)", "", f"X search: {query}", parser.text[:650]))
     return hits
 
 
-def fetch_threads_api():
+def fetch_nitter_search() -> SourceResult:
+    """Free, best-effort HTML search on an instance that currently permits scraping.
+    Teapawt free search can be cached/community-limited; this is not full live X access.
+    """
+    queries = ["claude.ai/referral", '"Claude guest pass"', '"Claude Pro" "free week"']
+    hosts = ["https://xitter.cf", "https://nitter.cf"]
+    hits: list[Hit] = []
+    successful = 0
+    notes = []
+
+    for query in queries:
+        query_ok = False
+        for host in hosts:
+            url = host + "/search?" + urllib.parse.urlencode({"f": "tweets", "q": query})
+            try:
+                page = http_get(
+                    url,
+                    headers={"Accept": "text/html", "Referer": host + "/"},
+                    max_bytes=2 * 1024 * 1024,
+                )
+                found = parse_nitter_page(page, query)
+                hits.extend(found)
+                successful += 1
+                notes.append(f"{host.split('//')[-1]} query ok ({len(found)} links)")
+                query_ok = True
+                break
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                notes.append(f"{host.split('//')[-1]}: {str(exc)[:70]}")
+        if not query_ok:
+            log.warning("X Nitter query failed: %s", query)
+        time.sleep(0.2)
+
+    if successful:
+        return SourceResult("X (Nitter search)", True, "; ".join(notes)[:450], hits)
+    return SourceResult("X (Nitter search)", False, "; ".join(notes)[:450])
+
+
+def fetch_bluesky_query(query: str) -> SourceResult:
+    # This endpoint spelling/host is intentional: the older public.api endpoint
+    # has returned 403s. Community reports identify api.bsky.app + lowercase searchposts.
+    url = "https://api.bsky.app/xrpc/app.bsky.feed.searchposts?" + urllib.parse.urlencode({
+        "q": query,
+        "sort": "latest",
+        "limit": "100",
+    })
+    try:
+        payload = json.loads(http_get(url, {"Accept": "application/json"}, 2 * 1024 * 1024))
+        posts = payload.get("posts", [])
+        hits: list[Hit] = []
+        for post in posts:
+            record = post.get("record", {})
+            body = record.get("text", "")
+            embed = record.get("embed") or post.get("embed") or {}
+            external = embed.get("external", {}) if isinstance(embed, dict) else {}
+            urls = [body, external.get("uri", "")]
+            for facet in record.get("facets", []) or []:
+                for feature in facet.get("features", []) or []:
+                    if feature.get("$type", "").endswith("#link"):
+                        urls.append(feature.get("uri", ""))
+            author = post.get("author", {}).get("handle", "unknown")
+            post_uri = post.get("uri", "")
+            post_id = post_uri.rsplit("/", 1)[-1]
+            post_url = f"https://bsky.app/profile/{author}/post/{post_id}" if post_id else "https://bsky.app"
+            published = record.get("createdAt", "")
+            hits.extend(make_hits(
+                urls, "Bluesky", post_url, f"Post by @{author}", clean_text(body), published
+            ))
+        return SourceResult(f"Bluesky ({query})", True, f"{len(posts)} posts; {len(hits)} referral URLs", hits)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
+        log.warning("Bluesky query failed: %s", exc)
+        return SourceResult(f"Bluesky ({query})", False, str(exc)[:180])
+
+
+def fetch_threads_api(query: str) -> SourceResult:
     token = os.getenv("THREADS_ACCESS_TOKEN", "").strip()
     if not token:
-        return []
+        return SourceResult("Threads official API", False, "not configured (Meta permission/token required)")
     params = urllib.parse.urlencode({
-        "q": "claude.ai/referral",
+        "q": query,
         "search_type": "RECENT",
         "limit": "100",
         "fields": "id,text,permalink,timestamp,username",
         "access_token": token,
     })
-    url = "https://graph.threads.net/v1.0/keyword_search?" + params
+    # Official current host is graph.threads.com, not graph.threads.net.
+    url = "https://graph.threads.com/v1.0/keyword_search?" + params
     try:
-        payload = json.loads(http_get(url, {"Accept": "application/json"}, 3 * 1024 * 1024))
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError, json.JSONDecodeError) as exc:
-        log.warning("Official Threads search unavailable: %s", exc)
-        return []
-    hits = []
-    for post in payload.get("data", []):
-        body = post.get("text", "")
-        for referral in extract_referrals(body):
-            hits.append(Hit(
-                referral, "Threads (official API)",
+        payload = json.loads(http_get(url, {"Accept": "application/json"}, 2 * 1024 * 1024))
+        posts = payload.get("data", [])
+        hits = []
+        for post in posts:
+            body = post.get("text", "")
+            hits.extend(make_hits(
+                [body],
+                "Threads (official API)",
                 post.get("permalink", "https://www.threads.com"),
                 f"Thread by @{post.get('username', 'unknown')}",
-                clean_text(body)[:650], post.get("timestamp", ""),
+                clean_text(body),
+                post.get("timestamp", ""),
             ))
-    return hits
+        return SourceResult("Threads official API", True, f"{len(posts)} posts; {len(hits)} referral URLs", hits)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
+        log.warning("Threads API unavailable: %s", exc)
+        return SourceResult("Threads official API", False, str(exc)[:180])
 
 
-def collect_hits():
-    # Public search-index coverage only; not a complete or guaranteed live X/Threads feed.
-    x_query = '(site:x.com OR site:twitter.com) ("claude.ai/referral" OR "Claude guest pass" OR "Claude Pro free week")'
-    threads_query = '(site:threads.com OR site:threads.net) ("claude.ai/referral" OR "Claude guest pass" OR "Claude Pro free week")'
-    hits = []
-    hits.extend(fetch_feed(bing_rss(x_query), "X (public search index)"))
-    hits.extend(fetch_feed(bing_rss(threads_query), "Threads (public search index)"))
+def find_reddit_thread(markdown: str) -> str:
+    matches = REDDIT_THREAD_RE.findall(markdown or "")
+    for value in matches:
+        cleaned = value.rstrip(".,;:!?")
+        if "weekly_guest_pass_thread" in cleaned.lower() or "weekly-guest-pass-thread" in cleaned.lower():
+            return cleaned
+    return matches[0].rstrip(".,;:!?") if matches else ""
 
-    reddit_query = urllib.parse.urlencode({
+
+def fetch_reddit(state: dict) -> SourceResult:
+    """Read the current r/Claude weekly guest-pass thread through Jina Reader.
+    Reddit RSS was discontinued; this does not use Reddit's removed RSS endpoint.
+    """
+    thread_url = state.get("reddit_thread_url", "")
+    last_check = state.get("reddit_thread_checked_at", "")
+    refresh = True
+    try:
+        if last_check:
+            last_dt = datetime.fromisoformat(last_check)
+            refresh = utc_now() - last_dt > timedelta(hours=REDDIT_REFRESH_HOURS)
+    except (TypeError, ValueError):
+        refresh = True
+
+    if refresh or not thread_url:
+        search_url = (
+            "https://www.reddit.com/r/claude/search/?"
+            + urllib.parse.urlencode({
+                "q": '"Weekly Guest Pass Thread"',
+                "restrict_sr": "1",
+                "sort": "new",
+            })
+        )
+        search_result = fetch_reader(search_url, "Reddit weekly thread discovery")
+        if search_result.ok:
+            found_thread = find_reddit_thread(search_result.detail + " " + " ".join(
+                hit.post_url for hit in search_result.hits
+            ))
+            # Search content is held in the temporary detail field only when discovery succeeds.
+            # If no URL was detected from the result page, retain the last known thread.
+            if found_thread:
+                thread_url = found_thread
+                state["reddit_thread_url"] = thread_url
+        state["reddit_thread_checked_at"] = iso_now()
+
+    if not thread_url:
+        # Current public weekly thread found during the December 31, 2026 research pass.
+        thread_url = (
+            "https://www.reddit.com/r/claude/comments/1yxcanx/"
+            "weekly_guest_pass_thread_give_and_request_passes/"
+        )
+        state["reddit_thread_url"] = thread_url
+
+    result = fetch_reader(thread_url, "Reddit r/Claude weekly guest-pass thread")
+    if result.ok:
+        result.hits = make_hits(
+            [hit.url for hit in result.hits],
+            "Reddit r/Claude weekly guest-pass thread",
+            thread_url,
+            "Weekly Guest Pass Thread",
+            result.detail,
+        )
+    return result
+
+
+def reader_page_for_social(url: str, source: str) -> SourceResult:
+    return fetch_reader(url, source)
+
+
+def collect_sources(state: dict) -> list[SourceResult]:
+    results: list[SourceResult] = []
+
+    # X is the priority: direct free Nitter-compatible search plus search-index feeds.
+    results.append(fetch_nitter_search())
+    results.append(fetch_bing(
+        '(site:x.com OR site:twitter.com) ("claude.ai/referral" OR "Claude guest pass" OR "Claude Pro free week")',
+        "X (Bing public index)",
+    ))
+    # Threads: public index for no-approval use; official API if the user later obtains approval.
+    results.append(fetch_bing(
+        '(site:threads.com OR site:threads.net) ("claude.ai/referral" OR "Claude guest pass" OR "Claude Pro free week")',
+        "Threads (Bing public index)",
+    ))
+
+    # Jina Reader attempts to render the public search pages without a paid social API.
+    # If a platform serves a login/challenge page, the source is marked as low/no coverage.
+    x_search_url = "https://x.com/search?" + urllib.parse.urlencode({
         "q": '"claude.ai/referral" OR "Claude guest pass"',
-        "sort": "new",
-        "t": "day",
+        "f": "live",
     })
-    hits.extend(fetch_feed("https://www.reddit.com/search.rss?" + reddit_query, "Reddit"))
-    hits.extend(fetch_bluesky())
-    hits.extend(fetch_threads_api())
+    threads_search_url = "https://www.threads.com/search?" + urllib.parse.urlencode({
+        "q": '"claude.ai/referral" OR "Claude guest pass"',
+    })
+    results.append(reader_page_for_social(x_search_url, "X (Jina public-page reader)"))
+    results.append(reader_page_for_social(threads_search_url, "Threads (Jina public-page reader)"))
+
+    # Reddit search RSS was shut down. Read the subreddit search page and weekly thread instead.
+    results.append(fetch_reddit(state))
+
+    # Bluesky is a free public API and works as an additional discovery source.
+    results.append(fetch_bluesky_query("claude.ai/referral"))
+    results.append(fetch_bluesky_query('"Claude guest pass"'))
+
+    # Official Threads search is optional and only works for public posts after Meta approval.
+    results.append(fetch_threads_api("claude.ai/referral"))
 
     extra = os.getenv("EXTRA_RSS_URLS", "")
     for index, feed_url in enumerate((x.strip() for x in re.split(r"[\n,]+", extra) if x.strip()), 1):
-        hits.extend(fetch_feed(feed_url, f"Extra RSS #{index}"))
-    return hits
+        try:
+            body = http_get(feed_url)
+            hits, item_count, _ = parse_feed(body, f"Extra RSS #{index}")
+            results.append(SourceResult(f"Extra RSS #{index}", True, f"{item_count} items; {len(hits)} links", hits))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, ET.ParseError) as exc:
+            results.append(SourceResult(f"Extra RSS #{index}", False, str(exc)[:180]))
+
+    return results
 
 
-def load_state():
-    try:
-        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        values = data.get("seen_urls", [])
-        return [url for url in values if isinstance(url, str)] if isinstance(values, list) else []
-    except FileNotFoundError:
-        return []
-    except (OSError, json.JSONDecodeError) as exc:
-        log.warning("Could not read state: %s", exc)
-        return []
-
-
-def save_state(values):
-    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-        "seen_urls": list(dict.fromkeys(values))[-MAX_SEEN:],
+def load_state() -> dict:
+    default = {
+        "updated_at": None,
+        "seen_urls": [],
+        "reddit_thread_url": "",
+        "reddit_thread_checked_at": "",
+        "last_heartbeat_at": "",
+        "last_source_warning_at": "",
     }
+    try:
+        saved = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        if isinstance(saved, dict):
+            default.update(saved)
+        if not isinstance(default.get("seen_urls"), list):
+            default["seen_urls"] = []
+        return default
+    except FileNotFoundError:
+        return default
+    except (OSError, json.JSONDecodeError) as exc:
+        log.warning("Could not read saved state: %s", exc)
+        return default
+
+
+def save_state(state: dict) -> None:
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    state["updated_at"] = iso_now()
+    state["seen_urls"] = list(dict.fromkeys(
+        item for item in state.get("seen_urls", []) if isinstance(item, str)
+    ))[-MAX_SEEN:]
     temporary = STATE_PATH.with_suffix(".tmp")
-    temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    temporary.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     temporary.replace(STATE_PATH)
 
 
-def telegram_send(token, chat_id, message):
+def telegram_send(token: str, chat_id: str, message: str) -> None:
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     body = json.dumps({
         "chat_id": chat_id,
@@ -251,7 +573,8 @@ def telegram_send(token, chat_id, message):
         "disable_web_page_preview": True,
     }).encode("utf-8")
     request = urllib.request.Request(
-        url, data=body,
+        url,
+        data=body,
         headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
         method="POST",
     )
@@ -259,21 +582,21 @@ def telegram_send(token, chat_id, message):
         with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
             result = json.loads(response.read(1024 * 1024))
     except urllib.error.HTTPError as exc:
-        # Do not print exc itself: its URL contains the bot token.
+        # Never print the HTTPError itself: its URL contains the bot token.
         try:
-            detail = json.loads(exc.read(64 * 1024)).get("description", "Unknown Telegram API error")
+            detail = json.loads(exc.read(64 * 1024)).get("description", "Unknown Telegram error")
         except (ValueError, OSError, AttributeError):
             detail = "Telegram rejected the request; response body could not be parsed"
-        raise RuntimeError(f"Telegram API rejected the message (HTTP {exc.code}): {detail}") from None
+        raise RuntimeError(f"Telegram rejected the message (HTTP {exc.code}): {detail}") from None
     if not result.get("ok"):
-        raise RuntimeError(f"Telegram API rejected the message: {result.get('description', 'unknown error')}")
+        raise RuntimeError(f"Telegram rejected the message: {result.get('description', 'unknown error')}")
 
 
-def esc(value):
+def esc(value: str) -> str:
     return html.escape(value or "", quote=True)
 
 
-def display_date(value):
+def display_date(value: str) -> str:
     if not value:
         return "Not provided by source"
     try:
@@ -282,32 +605,109 @@ def display_date(value):
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc).strftime("%d %b %Y, %H:%M UTC")
     except (TypeError, ValueError, OverflowError):
-        return value[:80]
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return dt.astimezone(timezone.utc).strftime("%d %b %Y, %H:%M UTC")
+        except (TypeError, ValueError, OverflowError):
+            return value[:80]
 
 
-def format_alert(hit, other_sources=None):
-    sources = ", ".join(dict.fromkeys([hit.source, *(other_sources or [])]))
+def source_priority(source: str) -> int:
+    value = source.lower()
+    if "x (" in value:
+        return 0
+    if "threads" in value:
+        return 1
+    if "reddit" in value:
+        return 2
+    if "bluesky" in value:
+        return 3
+    return 4
+
+
+def format_alert(hit: Hit, other_sources: list[str]) -> str:
+    source_names = list(dict.fromkeys([hit.source, *other_sources]))
     lines = [
         "🚨 <b>CLAUDE PRO GUEST PASS FOUND</b>",
         "",
         f'🎟 <a href="{esc(hit.url)}">OPEN REFERRAL LINK</a>',
-        f"🔎 <b>Found on:</b> {esc(sources)}",
+        f"🔎 <b>Found on:</b> {esc(', '.join(source_names))}",
         f"🕒 <b>Post date:</b> {esc(display_date(hit.published))}",
     ]
     if hit.post_url.startswith(("https://", "http://")):
         lines.append(f'🗨 <b>Original post:</b> <a href="{esc(hit.post_url)}">Open source</a>')
     if hit.title:
-        lines.append(f"<b>Title:</b> {esc(hit.title[:220])}")
+        lines.append(f"<b>Post:</b> {esc(hit.title[:200])}")
     if hit.excerpt:
-        lines.extend(["", esc(hit.excerpt[:550])])
+        lines.extend(["", esc(hit.excerpt[:450])])
     lines.extend([
         "",
-        "⚠️ <b>Not pre-validated.</b> Slots may be exhausted or revoked. Confirm the 7-day offer on Claude before entering payment details.",
+        "⚠️ <b>Unverified availability:</b> the pass may be expired or already redeemed. "
+        "Claude requires an eligible recipient; confirm that checkout explicitly shows the 7-day Pro trial.",
     ])
     return "\n".join(lines)[:3900]
 
 
-def main():
+def status_summary(results: list[SourceResult]) -> str:
+    lines = []
+    for result in results:
+        icon = "✅" if result.ok else "⚠️"
+        lines.append(f"{icon} {result.name}: {result.detail}")
+    return "\n".join(lines)
+
+
+def send_daily_heartbeat(token: str, chat_id: str, state: dict, results: list[SourceResult], new_count: int) -> bool:
+    last = state.get("last_heartbeat_at", "")
+    try:
+        last_dt = datetime.fromisoformat(last) if last else datetime.min.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        last_dt = datetime.min.replace(tzinfo=timezone.utc)
+    if utc_now() - last_dt < timedelta(hours=HEARTBEAT_HOURS):
+        return False
+
+    ist = utc_now().astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST")
+    message = (
+        "🛰 <b>Claude Pass Radar — daily health check</b>\n\n"
+        f"Last completed scan: <b>{esc(ist)}</b>\n"
+        f"New referral links in this scan: <b>{new_count}</b>\n\n"
+        "<b>Source diagnostics</b>\n"
+        f"{esc(status_summary(results))}\n\n"
+        "No referral alert means no new referral URL was found in the sources that responded. "
+        "Public indexing and platform access can be incomplete."
+    )
+    telegram_send(token, chat_id, message[:3900])
+    state["last_heartbeat_at"] = iso_now()
+    return True
+
+
+def maybe_send_source_warning(token: str, chat_id: str, state: dict, results: list[SourceResult]) -> bool:
+    # Warn only when every priority social/discovery route is down, and rate-limit the warning.
+    priority_names = ("X (Nitter search)", "X (Bing public index)", "Threads (Bing public index)",
+                      "X (Jina public-page reader)", "Threads (Jina public-page reader)")
+    priority = [r for r in results if r.name in priority_names]
+    if not priority or any(r.ok for r in priority):
+        return False
+
+    last = state.get("last_source_warning_at", "")
+    try:
+        last_dt = datetime.fromisoformat(last) if last else datetime.min.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        last_dt = datetime.min.replace(tzinfo=timezone.utc)
+    if utc_now() - last_dt < timedelta(hours=6):
+        return False
+
+    message = (
+        "⚠️ <b>Claude Pass Radar source outage</b>\n\n"
+        "All X/Threads public discovery routes failed during this scan. "
+        "The bot is alive, but this scan could not search its priority platforms.\n\n"
+        f"{esc(status_summary(priority))}"
+    )
+    telegram_send(token, chat_id, message[:3900])
+    state["last_source_warning_at"] = iso_now()
+    return True
+
+
+def main() -> int:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
@@ -319,41 +719,53 @@ def main():
             telegram_send(
                 token, chat_id,
                 "✅ <b>Claude Pass Radar is connected.</b>\n\n"
-                "This is a test notification. Public sources will be checked on the scheduled workflow.",
+                "Telegram delivery test succeeded. Public-source monitoring is a separate check.",
             )
+            log.info("Test notification sent.")
+            return 0
         except (urllib.error.URLError, TimeoutError, OSError, ValueError, RuntimeError) as exc:
             log.error("%s", exc)
             return 1
-        log.info("Test notification sent.")
-        return 0
 
-    hits = collect_hits()
-    log.info("Found %d referral mentions across monitored sources", len(hits))
-    grouped = {}
-    for hit in hits:
+    state = load_state()
+    before = json.dumps(state, sort_keys=True)
+    results = collect_sources(state)
+    all_hits = [hit for result in results for hit in result.hits]
+    grouped: dict[str, list[Hit]] = {}
+    for hit in all_hits:
         grouped.setdefault(hit.url, []).append(hit)
 
-    seen = load_state()
-    seen_set = set(seen)
-    new_urls = [url for url in grouped if url not in seen_set]
-    if not new_urls:
-        log.info("No new referral URLs.")
-        return 0
+    seen = set(state.get("seen_urls", []))
+    new_urls = [url for url in grouped if url not in seen]
+    log.info("Source summary:\n%s", status_summary(results))
+    log.info("Total referral URLs: %d; new URLs: %d", len(grouped), len(new_urls))
 
-    sent = []
+    sent_urls = []
     for url in new_urls:
-        group = grouped[url]
-        extra_sources = [hit.source for hit in group[1:]]
+        group = sorted(grouped[url], key=lambda item: source_priority(item.source))
+        primary = group[0]
+        other_sources = [item.source for item in group[1:]]
         try:
-            telegram_send(token, chat_id, format_alert(group[0], extra_sources))
+            telegram_send(token, chat_id, format_alert(primary, other_sources))
         except (urllib.error.URLError, TimeoutError, OSError, ValueError, RuntimeError) as exc:
             log.error("Could not send referral alert: %s", exc)
             return 1
-        sent.append(url)
-        log.info("Alert delivered for %s", url)
-        time.sleep(0.25)
+        sent_urls.append(url)
+        log.info("Telegram referral alert delivered: %s", url)
+        time.sleep(0.2)
 
-    save_state([*seen, *sent])
+    if sent_urls:
+        state["seen_urls"] = list(state.get("seen_urls", [])) + sent_urls
+
+    try:
+        send_daily_heartbeat(token, chat_id, state, results, len(sent_urls))
+        maybe_send_source_warning(token, chat_id, state, results)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, RuntimeError) as exc:
+        log.error("Could not send status message: %s", exc)
+
+    if json.dumps(state, sort_keys=True) != before:
+        save_state(state)
+
     return 0
 
 
