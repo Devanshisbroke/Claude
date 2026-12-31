@@ -67,12 +67,99 @@ class FeedParsingTests(unittest.TestCase):
 
 
 class FreshnessTests(unittest.TestCase):
-    def test_recent_posts_are_kept_and_old_timestamped_posts_are_ignored(self):
-        recent = datetime.now(timezone.utc).isoformat()
-        old = (datetime.now(timezone.utc) - timedelta(days=9)).isoformat()
+    def test_posts_under_one_hour_are_kept(self):
+        recent = (datetime.now(timezone.utc) - timedelta(minutes=45)).isoformat()
         self.assertTrue(monitor.is_recent_post(recent))
+
+    def test_posts_older_than_one_hour_are_rejected(self):
+        old = (datetime.now(timezone.utc) - timedelta(minutes=61)).isoformat()
         self.assertFalse(monitor.is_recent_post(old))
-        self.assertTrue(monitor.is_recent_post(""))  # Keep results when a source omits its date.
+
+    def test_missing_timestamp_is_rejected(self):
+        self.assertFalse(monitor.is_recent_post(""))
+
+    def test_posts_many_days_old_are_rejected(self):
+        old = (datetime.now(timezone.utc) - timedelta(days=9)).isoformat()
+        self.assertFalse(monitor.is_recent_post(old))
+
+
+
+class ValidationTests(unittest.TestCase):
+    class FakeResponse:
+        def __init__(self, body, url="https://claude.ai/referral/AbC123xyz", status=200):
+            self.body = body
+            self.url = url
+            self.status = status
+            self.closed = False
+
+        def getcode(self):
+            return self.status
+
+        def geturl(self):
+            return self.url
+
+        def read(self, size=-1):
+            return self.body[:size] if size >= 0 else self.body
+
+        def close(self):
+            self.closed = True
+
+    @patch("monitor.urllib.request.build_opener")
+    def test_accepts_explicit_guest_pass_signup_page_and_opens_once(self, build_opener):
+        response = self.FakeResponse(
+            b"<html><p>Guest pass applied. Create an account to start your 7-day free trial.</p></html>"
+        )
+        opener = build_opener.return_value
+        opener.open.return_value = response
+
+        status, reason = monitor.validate_referral_url("https://claude.ai/referral/AbC123xyz")
+
+        self.assertEqual(status, "valid")
+        self.assertIn("guest-pass/signup", reason)
+        self.assertEqual(opener.open.call_count, 1)
+        self.assertTrue(response.closed)
+        request = opener.open.call_args.args[0]
+        self.assertEqual(request.get_method(), "GET")
+        self.assertNotIn("Cookie", request.headers)
+
+    @patch("monitor.urllib.request.build_opener")
+    def test_rejects_explicitly_invalid_or_expired_pass(self, build_opener):
+        response = self.FakeResponse(
+            b"<html>This referral link is no longer valid.</html>"
+        )
+        build_opener.return_value.open.return_value = response
+
+        status, _ = monitor.validate_referral_url("https://claude.ai/referral/AbC123xyz")
+
+        self.assertEqual(status, "invalid")
+
+    @patch("monitor.urllib.request.build_opener")
+    def test_fails_closed_on_generic_page_without_guest_pass_signal(self, build_opener):
+        response = self.FakeResponse(b"<html>Welcome to Claude. Log in to continue.</html>")
+        build_opener.return_value.open.return_value = response
+
+        status, reason = monitor.validate_referral_url("https://claude.ai/referral/AbC123xyz")
+
+        self.assertEqual(status, "unknown")
+        self.assertIn("no clear guest-pass confirmation", reason)
+
+    @patch("monitor.urllib.request.build_opener")
+    def test_rejects_redirect_outside_claude_domain(self, build_opener):
+        response = self.FakeResponse(
+            b"<html>Guest pass applied</html>",
+            url="https://example.com/collect",
+        )
+        build_opener.return_value.open.return_value = response
+
+        status, _ = monitor.validate_referral_url("https://claude.ai/referral/AbC123xyz")
+
+        self.assertEqual(status, "unknown")
+
+    def test_rejects_noncanonical_referral_input_without_opening(self):
+        with patch("monitor.urllib.request.build_opener") as build_opener:
+            status, _ = monitor.validate_referral_url("https://notclaude.ai/referral/AbC123xyz")
+            self.assertEqual(status, "invalid")
+            build_opener.assert_not_called()
 
 
 class SocialPostTests(unittest.TestCase):
